@@ -1,0 +1,436 @@
+//! CW (Morse) modem at 8 kHz: a keyed tone transmitter and an adaptive-speed receiver.
+//!
+//! Receive: the audio is mixed down from the tuned tone and low-passed to an envelope. An adaptive
+//! threshold turns the envelope into key-down/key-up, the dit and dah lengths are tracked as the sender's
+//! speed drifts, and the gaps separate elements, characters and words.
+
+use crate::dsp::{C32, RATE, TAU};
+
+pub const MIN_WPM: u32 = 5;
+pub const MAX_WPM: u32 = 60;
+
+/// Morse for a character as dots and dashes, or None if it has no code.
+fn morse(c: char) -> Option<&'static str> {
+    Some(match c.to_ascii_uppercase() {
+        'A' => ".-",
+        'B' => "-...",
+        'C' => "-.-.",
+        'D' => "-..",
+        'E' => ".",
+        'F' => "..-.",
+        'G' => "--.",
+        'H' => "....",
+        'I' => "..",
+        'J' => ".---",
+        'K' => "-.-",
+        'L' => ".-..",
+        'M' => "--",
+        'N' => "-.",
+        'O' => "---",
+        'P' => ".--.",
+        'Q' => "--.-",
+        'R' => ".-.",
+        'S' => "...",
+        'T' => "-",
+        'U' => "..-",
+        'V' => "...-",
+        'W' => ".--",
+        'X' => "-..-",
+        'Y' => "-.--",
+        'Z' => "--..",
+        '0' => "-----",
+        '1' => ".----",
+        '2' => "..---",
+        '3' => "...--",
+        '4' => "....-",
+        '5' => ".....",
+        '6' => "-....",
+        '7' => "--...",
+        '8' => "---..",
+        '9' => "----.",
+        '.' => ".-.-.-",
+        ',' => "--..--",
+        '?' => "..--..",
+        '\'' => ".----.",
+        '!' => "-.-.--",
+        '/' => "-..-.",
+        '(' => "-.--.",
+        ')' => "-.--.-",
+        '&' => ".-...",
+        ':' => "---...",
+        ';' => "-.-.-.",
+        '=' => "-...-",   // BT
+        '+' => ".-.-.",   // AR
+        '-' => "-....-",
+        '_' => "..--.-",
+        '"' => ".-..-.",
+        '$' => "...-..-",
+        '@' => ".--.-.",
+        _ => return None,
+    })
+}
+
+fn from_morse(code: &str) -> Option<char> {
+    const CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,?'!/()&:;=+-_\"$@";
+    CHARS.chars().find(|&c| morse(c) == Some(code))
+}
+
+/// Samples in one dit (the PARIS standard: 50 dit-lengths per word).
+fn dit_samples(wpm: u32) -> f32 {
+    1.2 / wpm.clamp(MIN_WPM, MAX_WPM) as f32 * RATE
+}
+
+// ------------------------------------------------------------------- transmit
+
+pub struct Modulator {
+    freq: f32,
+    wpm: u32,
+    phase: f32,
+}
+
+impl Modulator {
+    pub fn new(wpm: u32, freq: f32) -> Self {
+        Self { freq, wpm, phase: 0.0 }
+    }
+
+    fn tone(&mut self, on: bool, n: usize, amp: f32, out: &mut Vec<f32>) {
+        let w = TAU * self.freq / RATE;
+        let ramp = (0.005 * RATE) as usize; // 5 ms raised-cosine edges: no key clicks
+        for i in 0..n {
+            let mut g = if on { 1.0 } else { 0.0 };
+            if on {
+                let edge = i.min(n - 1 - i);
+                if edge < ramp {
+                    g = 0.5 * (1.0 - (std::f32::consts::PI * edge as f32 / ramp as f32).cos());
+                }
+            }
+            out.push(amp * g * self.phase.sin());
+            self.phase += w;
+            if self.phase > TAU {
+                self.phase -= TAU;
+            }
+        }
+    }
+
+    pub fn transmit_text(&mut self, text: &str, amp: f32) -> Vec<f32> {
+        let dit = dit_samples(self.wpm) as usize;
+        let mut out = Vec::new();
+        self.tone(false, dit * 2, amp, &mut out);
+        let mut first_word = true;
+        for word in text.split_whitespace() {
+            if !first_word {
+                self.tone(false, dit * 7, amp, &mut out);
+            }
+            first_word = false;
+            let mut first_char = true;
+            for c in word.chars() {
+                let Some(code) = morse(c) else { continue };
+                if !first_char {
+                    self.tone(false, dit * 3, amp, &mut out);
+                }
+                first_char = false;
+                for (i, e) in code.chars().enumerate() {
+                    if i > 0 {
+                        self.tone(false, dit, amp, &mut out);
+                    }
+                    self.tone(true, if e == '-' { dit * 3 } else { dit }, amp, &mut out);
+                }
+            }
+        }
+        self.tone(false, dit * 3, amp, &mut out);
+        out
+    }
+}
+
+// -------------------------------------------------------------------- receive
+
+pub struct Demodulator {
+    freq: f32,
+    phase: f32,
+    ref_phase: f32,
+    lp1: C32,
+    lp2: C32,
+    rlp1: C32,
+    rlp2: C32,
+    peak: f32,
+    ref_peak: f32,
+    floor: f32,
+    down: bool,
+    run: u32, // samples in the current key-down or key-up state
+    dit: f32,
+    /// lengths of the key-down elements of the character being received
+    pending: Vec<f32>,
+    /// recent key-down lengths, used to find the dit/dah split (the sender's speed)
+    history: std::collections::VecDeque<f32>,
+    /// recent key-up lengths shorter than a word gap (element gaps and character gaps)
+    gaps: std::collections::VecDeque<f32>,
+    word_done: bool,
+    any: bool,
+    pub wpm_est: f32,
+}
+
+impl Demodulator {
+    pub fn new(wpm: u32, freq: f32) -> Self {
+        Self {
+            freq,
+            phase: 0.0,
+            ref_phase: 0.0,
+            lp1: C32::default(),
+            lp2: C32::default(),
+            rlp1: C32::default(),
+            rlp2: C32::default(),
+            peak: 0.0,
+            ref_peak: 0.0,
+            floor: 0.0,
+            down: false,
+            run: 0,
+            dit: dit_samples(wpm),
+            pending: Vec::new(),
+            history: std::collections::VecDeque::new(),
+            gaps: std::collections::VecDeque::new(),
+            word_done: true,
+            any: false,
+            wpm_est: wpm as f32,
+        }
+    }
+
+    pub fn set_freq(&mut self, f: f32) {
+        self.freq = f;
+    }
+
+    /// True while a keyed tone stands clearly above both its floor and the noise next to it.
+    pub fn locked(&self) -> bool {
+        self.peak > 1.8 * self.ref_peak.max(1e-9) && self.peak > 4.0 * self.floor.max(1e-9) && self.peak > 1e-4
+    }
+
+    /// Find the sender's dit length from the recent elements: split them into a short and a long group.
+    fn retune(&mut self) {
+        let mut v: Vec<f32> = self.history.iter().copied().collect();
+        if v.is_empty() {
+            return;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let (mut lo, mut hi) = (v[0].ln(), v[v.len() - 1].ln());
+        for _ in 0..8 {
+            let (mut sl, mut nl, mut sh, mut nh) = (0.0, 0, 0.0, 0);
+            for &x in &v {
+                let l = x.ln();
+                if (l - lo).abs() <= (l - hi).abs() {
+                    sl += l;
+                    nl += 1;
+                } else {
+                    sh += l;
+                    nh += 1;
+                }
+            }
+            if nl > 0 {
+                lo = sl / nl as f32;
+            }
+            if nh > 0 {
+                hi = sh / nh as f32;
+            }
+        }
+        let (lo, hi) = (lo.exp(), hi.exp());
+        if hi / lo >= 2.0 {
+            // two groups: dits and dahs (a dah is three dits)
+            self.dit = 0.5 * (lo + hi / 3.0);
+        } else {
+            // one group: it is all dits or all dahs; judge by the previous estimate
+            let c = (lo * hi).sqrt();
+            self.dit = if c < 1.73 * self.dit { c } else { c / 3.0 };
+        }
+        self.wpm_est = 1.2 * RATE / self.dit;
+    }
+
+    /// Key-up length that ends a character: twice the element gap. The element gap is the shortest recent
+    /// gap, which is right even while the dit estimate is still wrong at the start of a transmission.
+    fn char_gap(&self) -> f32 {
+        match self.gaps.iter().copied().fold(f32::MAX, f32::min) {
+            g if g < f32::MAX => 2.0 * g,
+            _ => 2.5 * self.dit, // nothing heard yet: be a little generous
+        }
+    }
+
+    fn flush_char(&mut self, text: &mut String) {
+        if self.pending.is_empty() {
+            return;
+        }
+        for &l in &self.pending {
+            self.history.push_back(l);
+        }
+        while self.history.len() > 24 {
+            self.history.pop_front();
+        }
+        self.retune();
+        let split = 1.73 * self.dit;
+        let code: String = self.pending.iter().map(|&l| if l < split { '.' } else { '-' }).collect();
+        self.pending.clear();
+        if code.len() <= 8 {
+            text.push(from_morse(&code).unwrap_or('*'));
+            self.any = true;
+        }
+    }
+
+    pub fn process(&mut self, samples: &[f32], text: &mut String) {
+        let w = TAU * self.freq / RATE;
+        let rw = TAU * (self.freq + 400.0) / RATE; // a noise-only reference channel beside the tone
+        let a = 0.07; // two-pole low pass, about 100 Hz wide
+        for &x in samples {
+            let z = C32::new(x * self.phase.cos(), -x * self.phase.sin());
+            self.phase += w;
+            if self.phase > TAU {
+                self.phase -= TAU;
+            }
+            self.lp1.re += a * (z.re - self.lp1.re);
+            self.lp1.im += a * (z.im - self.lp1.im);
+            self.lp2.re += a * (self.lp1.re - self.lp2.re);
+            self.lp2.im += a * (self.lp1.im - self.lp2.im);
+            let env = self.lp2.mag();
+
+            let rz = C32::new(x * self.ref_phase.cos(), -x * self.ref_phase.sin());
+            self.ref_phase += rw;
+            if self.ref_phase > TAU {
+                self.ref_phase -= TAU;
+            }
+            self.rlp1.re += a * (rz.re - self.rlp1.re);
+            self.rlp1.im += a * (rz.im - self.rlp1.im);
+            self.rlp2.re += a * (self.rlp1.re - self.rlp2.re);
+            self.rlp2.im += a * (self.rlp1.im - self.rlp2.im);
+            let renv = self.rlp2.mag();
+
+            // adaptive levels: peaks decay over seconds, the floor tracks the quiet level
+            let decay = 1.0 / (RATE * 4.0);
+            if env > self.peak {
+                self.peak = env;
+            } else {
+                self.peak += (env - self.peak) * decay;
+            }
+            if renv > self.ref_peak {
+                self.ref_peak = renv;
+            } else {
+                self.ref_peak += (renv - self.ref_peak) * decay;
+            }
+            if env < self.floor || self.floor == 0.0 {
+                self.floor += (env - self.floor) * 0.01;
+            } else {
+                self.floor += (env - self.floor) * (1.0 / (RATE * 3.0));
+            }
+            let valid = self.locked();
+            let span = self.peak - self.floor;
+            let (hi, lo) = (self.floor + 0.55 * span, self.floor + 0.35 * span);
+
+            let now_down = if self.down { valid && env > lo } else { valid && env > hi };
+            if now_down != self.down {
+                let len = self.run as f32;
+                if self.down {
+                    // a glitch far shorter than a dit is noise
+                    if len >= 0.35 * self.dit {
+                        self.pending.push(len);
+                    }
+                } else {
+                    if len > 0.25 * self.dit && len < 4.0 * self.dit.max(self.char_gap() * 0.5) && !self.pending.is_empty() {
+                        self.gaps.push_back(len);
+                        if self.gaps.len() > 12 {
+                            self.gaps.pop_front();
+                        }
+                    }
+                    if len > self.char_gap() {
+                        self.flush_char(text);
+                    }
+                }
+                self.down = now_down;
+                self.run = 0;
+                self.word_done = false;
+                continue;
+            }
+            self.run += 1;
+            if !self.down {
+                let gap = self.run as f32;
+                if gap > self.char_gap() && !self.pending.is_empty() {
+                    self.flush_char(text);
+                }
+                if gap > 5.0 * self.dit && !self.word_done && self.any {
+                    text.push(' ');
+                    self.word_done = true;
+                    self.any = false;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(n: usize, level: f32, seed: &mut u32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * level
+            })
+            .collect()
+    }
+
+    fn run(tx_wpm: u32, rx_wpm: u32, tx_hz: f32, rx_hz: f32, noise_level: f32, msg: &str) -> String {
+        let mut audio = vec![0.0; 4000];
+        audio.extend(Modulator::new(tx_wpm, tx_hz).transmit_text(msg, 0.5));
+        audio.extend(vec![0.0; 16000]);
+        if noise_level > 0.0 {
+            let mut seed = 99;
+            let n = noise(audio.len(), noise_level, &mut seed);
+            for (a, b) in audio.iter_mut().zip(n) {
+                *a += b;
+            }
+        }
+        let mut d = Demodulator::new(rx_wpm, rx_hz);
+        let mut out = String::new();
+        d.process(&audio, &mut out);
+        out
+    }
+
+    #[test]
+    fn table_roundtrip() {
+        for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,?'!/()&:;=+-_\"$@".chars() {
+            assert_eq!(from_morse(morse(c).unwrap()), Some(c));
+        }
+        assert_eq!(morse('~'), None);
+    }
+
+    #[test]
+    fn paris_timing() {
+        // "PARIS " is 50 dit-lengths: at 20 wpm one word takes 3 s
+        let audio = Modulator::new(20, 700.0).transmit_text("PARIS", 0.5);
+        let secs = audio.len() as f32 / RATE;
+        assert!((2.7..3.2).contains(&secs), "PARIS at 20 wpm took {secs}s");
+    }
+
+    #[test]
+    fn clean_at_several_speeds() {
+        for wpm in [10u32, 15, 20, 25, 30] {
+            let out = run(wpm, 20, 700.0, 700.0, 0.0, "CQ CQ DE W1AW K");
+            assert!(out.contains("CQ CQ DE W1AW K"), "{wpm} wpm: got {out:?}");
+        }
+    }
+
+    #[test]
+    fn digits_and_punctuation() {
+        let out = run(18, 18, 800.0, 800.0, 0.0, "RST 599 QTH? NAME IS BOB, 73.");
+        assert!(out.contains("RST 599 QTH? NAME IS BOB, 73."), "got {out:?}");
+    }
+
+    #[test]
+    fn through_noise_and_off_tune() {
+        let out = run(20, 20, 700.0, 715.0, 1.0, "TEST DE K1ABC");
+        assert!(out.contains("TEST DE K1ABC"), "got {out:?}");
+    }
+
+    #[test]
+    fn silence_and_noise_print_nothing() {
+        let mut seed = 5;
+        let mut d = Demodulator::new(20, 700.0);
+        let mut out = String::new();
+        d.process(&noise(8000 * 30, 1.0, &mut seed), &mut out);
+        assert!(out.trim().len() <= 2, "noise produced {out:?}");
+    }
+}

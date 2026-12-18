@@ -1,4 +1,5 @@
 use crate::audio::{self, Audio};
+use crate::cw;
 use crate::olivia;
 use crate::psk31;
 use crate::rig::{self, Method, Rig, RigCfg};
@@ -23,10 +24,11 @@ pub enum Mode {
     Rtty,
     Olivia,
     Contestia,
+    Cw,
 }
 
 impl Mode {
-    const ALL: [Mode; 4] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia];
+    const ALL: [Mode; 5] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -36,6 +38,7 @@ impl Mode {
     fn default_freq(self) -> f32 {
         match self {
             Mode::Psk31 => 1000.0,
+            Mode::Cw => 700.0,
             _ => 1500.0,
         }
     }
@@ -46,6 +49,7 @@ impl Mode {
             Mode::Rtty => "RTTY 45",
             Mode::Olivia => "Olivia",
             Mode::Contestia => "Contestia",
+            Mode::Cw => "CW",
         }
     }
 }
@@ -99,6 +103,8 @@ impl Mode {
         match self {
             Mode::Psk31 => [3.580, 7.070, 10.142, 14.070, 18.100, 21.070, 24.920, 28.120],
             Mode::Rtty => [3.580, 7.080, 10.140, 14.080, 18.100, 21.080, 24.920, 28.080],
+            // CW: the usual QRP calling frequencies
+            Mode::Cw => [3.560, 7.030, 10.106, 14.060, 18.096, 21.060, 24.906, 28.060],
             // Olivia and Contestia share their activity frequencies
             Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
         }
@@ -125,6 +131,10 @@ impl Default for Sections {
 
 fn one() -> u32 {
     1
+}
+
+fn default_wpm() -> u32 {
+    20
 }
 
 fn default_contestia() -> olivia::Config {
@@ -155,6 +165,8 @@ struct Settings {
     /// BPSK speed multiplier: 1 = BPSK31, 2 = BPSK63, 4 = BPSK125, 8 = BPSK250
     #[serde(default = "one")]
     psk_speed: u32,
+    #[serde(default = "default_wpm")]
+    cw_wpm: u32,
     #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
@@ -194,6 +206,7 @@ impl Default for Settings {
             olivia: olivia::Config::default(),
             rtty: rtty::Config::default(),
             psk_speed: 1,
+            cw_wpm: 20,
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -266,6 +279,7 @@ pub struct App {
     rtty: rtty::Demodulator,
     olivia: olivia::Demodulator,
     contestia: olivia::Demodulator,
+    cw: cw::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -310,6 +324,7 @@ impl App {
                     "rtty" => Mode::Rtty,
                     "olivia" => Mode::Olivia,
                     "contestia" => Mode::Contestia,
+                    "cw" => Mode::Cw,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -339,6 +354,7 @@ impl App {
             rtty: rtty::Demodulator::new(s.rtty, s.freq),
             olivia: olivia::Demodulator::new(s.olivia, s.freq),
             contestia: olivia::Demodulator::new(s.contestia, s.freq),
+            cw: cw::Demodulator::new(s.cw_wpm, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -433,6 +449,15 @@ impl App {
                 }
                 ui.label(RichText::new("Amateur RTTY is normally 45.45 baud / 170 Hz.").small().weak());
             }
+            Mode::Cw => {
+                let cur = self.s.cw_wpm;
+                let mut w = cur;
+                ui.add(egui::Slider::new(&mut w, cw::MIN_WPM..=cw::MAX_WPM).text("WPM (send)"));
+                if w != cur {
+                    self.s.cw_wpm = w;
+                }
+                ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
+            }
             Mode::Olivia | Mode::Contestia => {
                 let contestia = m == Mode::Contestia;
                 let cur = if contestia { self.s.contestia } else { self.s.olivia };
@@ -486,6 +511,7 @@ impl App {
         self.rtty.set_freq(self.s.freq);
         self.olivia.set_freq(self.s.freq);
         self.contestia.set_freq(self.s.freq);
+        self.cw.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -535,6 +561,7 @@ impl App {
             Mode::Rtty => rtty::Modulator::new(self.s.rtty, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
             Mode::Contestia => olivia::Modulator::new(self.s.contestia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
+            Mode::Cw => cw::Modulator::new(self.s.cw_wpm, self.s.freq).transmit_text(&text, self.s.tx_level),
         };
         if self.s.rig.method != Method::None {
             let st = self.rig.as_ref().map(|r| r.status());
@@ -587,6 +614,7 @@ impl App {
                 Mode::Rtty => self.rtty.process(&samples, &mut out),
                 Mode::Olivia => self.olivia.process(&samples, &mut out),
                 Mode::Contestia => self.contestia.process(&samples, &mut out),
+                Mode::Cw => self.cw.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -628,6 +656,14 @@ impl eframe::App for App {
                     String::new()
                 };
                 ui.label(RichText::new(format!("{:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                if self.s.mode == Mode::Cw {
+                    let (txt, col) = if self.cw.locked() {
+                        (format!("• signal  ~{:.0} wpm", self.cw.wpm_est), Color32::from_rgb(70, 200, 120))
+                    } else {
+                        ("• no signal".to_string(), Color32::GRAY)
+                    };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
                 if self.s.mode == Mode::Rtty {
                     let (txt, col) = if self.rtty.locked() { ("• signal", Color32::from_rgb(70, 200, 120)) } else { ("• no signal", Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
@@ -1238,6 +1274,15 @@ impl App {
         match self.s.mode {
             Mode::Psk31 => {
                 let (a, b) = (hz_to_x(f - psk31::baud(self.s.psk_speed) / 2.0), hz_to_x(f + psk31::baud(self.s.psk_speed) / 2.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Cw => {
+                let (a, b) = (hz_to_x(f - 50.0), hz_to_x(f + 50.0));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,

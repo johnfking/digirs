@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod cw;
 mod dsp;
 mod flex;
 mod netaudio;
