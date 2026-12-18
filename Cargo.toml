@@ -2,6 +2,7 @@
 name = "digirs"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "Modern cross-platform digital-mode ham radio terminal (PSK31, RTTY) in Rust"
 
 [dependencies]

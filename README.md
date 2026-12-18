@@ -28,3 +28,6 @@ Windows: allow DigiRS through the firewall (UDP) so Flex network audio can reach
 
 ## Tests
     cargo test
+
+## License
+GPL-3.0-only. See [LICENSE](LICENSE).
