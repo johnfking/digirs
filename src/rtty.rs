@@ -161,6 +161,9 @@ pub struct Demodulator {
     bit: f32,
     /// smoothed |mark-space| contrast: near 1 for a real signal, low for noise (the squelch)
     contrast: f32,
+    /// slow peak envelopes of the mark and space tone magnitudes (balance unequal fading)
+    env_m: f32,
+    env_s: f32,
     open: bool,
     freq: f32,
     pm: f32,
@@ -183,6 +186,8 @@ impl Demodulator {
             cfg,
             bit,
             contrast: 0.0,
+            env_m: 0.0,
+            env_s: 0.0,
             open: false,
             freq,
             pm: 0.0,
@@ -218,7 +223,12 @@ impl Demodulator {
             self.pm = (self.pm + wm) % TAU;
             self.ps = (self.ps + ws) % TAU;
             let (mm, sm) = (m.mag(), s.mag());
-            let disc = (mm - sm) / (mm + sm + 1e-6); // +1 = mark, -1 = space
+            // Each tone is scaled by its own recent peak so a faded tone still decides the bit.
+            self.env_m = if mm > self.env_m { mm } else { self.env_m * 0.9998 };
+            self.env_s = if sm > self.env_s { sm } else { self.env_s * 0.9998 };
+            let floor = 0.25 * self.env_m.max(self.env_s);
+            let (nm, ns) = (mm / (self.env_m.max(floor) + 1e-6), sm / (self.env_s.max(floor) + 1e-6));
+            let disc = (nm - ns) / (nm + ns + 1e-6); // +1 = mark, -1 = space
             self.contrast += (disc.abs() - self.contrast) * 0.002;
             if self.contrast > 0.62 {
                 self.open = true;
@@ -362,5 +372,59 @@ mod tests {
         let mut out = String::new();
         Demodulator::new(Config::default(), 1500.0).process(&audio, &mut out);
         assert!(out.contains("RYRYRY DE W1AW"), "got {out:?}");
+    }
+}
+
+#[cfg(test)]
+mod wavcheck {
+    use super::*;
+
+    /// Decode a recording: `DIGIRS_WAV=path cargo test rtty::wavcheck -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wav_file() {
+        let Ok(path) = std::env::var("DIGIRS_WAV") else { return };
+        let b = std::fs::read(path).unwrap();
+        let x: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        // power spectrum, 5 Hz steps, print local peaks
+        let mut spec = vec![];
+        let mut f = 200.0f32;
+        while f < 3000.0 {
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for (i, s) in x.iter().enumerate() {
+                let a = TAU * f * i as f32 / RATE;
+                re += s * a.cos();
+                im += s * a.sin();
+            }
+            spec.push((f, re * re + im * im));
+            f += 5.0;
+        }
+        let max = spec.iter().map(|p| p.1).fold(0.0, f32::max);
+        for i in 1..spec.len() - 1 {
+            if spec[i].1 > spec[i - 1].1 && spec[i].1 >= spec[i + 1].1 && spec[i].1 > max * 0.02 {
+                eprintln!("peak {:.0} Hz  rel {:.3}", spec[i].0, spec[i].1 / max);
+            }
+        }
+        let mut best = spec[0];
+        for p in &spec {
+            if p.1 > best.1 {
+                best = *p;
+            }
+        }
+        eprintln!("samples {} ({:.1}s) strongest {}", x.len(), x.len() as f32 / RATE, best.0);
+        for baud in BAUDS {
+            for shift in SHIFTS {
+                for rev in [false, true] {
+                    let cfg = Config { baud, shift, reverse: rev };
+                    let mut d = Demodulator::new(cfg, std::env::var("DIGIRS_CENTER").ok().and_then(|v| v.parse().ok()).unwrap_or(best.0));
+                    let mut out = String::new();
+                    d.process(&x, &mut out);
+                    let alpha = out.chars().filter(|c| c.is_ascii_alphabetic() || *c == ' ').count();
+                    if out.len() > 10 {
+                        eprintln!("{baud} {shift} rev={rev} alpha {alpha}/{}: {}", out.len(), out.replace('\n', "|"));
+                    }
+                }
+            }
+        }
     }
 }
