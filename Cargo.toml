@@ -11,7 +11,7 @@ cpal = "0.15"
 rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 # default-features = false avoids the libudev system dependency on Linux
-socket2 = "0.5"
+socket2 = { version = "0.5", features = ["all"] }
 serialport ={ version = "4", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
