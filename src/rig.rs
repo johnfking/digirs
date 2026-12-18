@@ -443,6 +443,8 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
                     let tag = pending.remove(&rseq);
                     let stream_id = u32::from_str_radix(msg.trim().trim_start_matches("0x"), 16).unwrap_or(0);
                     match (tag, code) {
+                        // 0x1xxxxxxx replies are informational (e.g. "unknown client program"), not errors
+                        (None, c) if c >> 28 == 1 => {}
                         (Some(Pend::RxCreate), 0) => {
                             if let Some(n) = &net {
                                 n.rx_stream.store(stream_id, Relaxed);
