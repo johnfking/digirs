@@ -80,6 +80,41 @@ impl Default for Settings {
     }
 }
 
+/// `--demo`: loops two synthetic PSK31 signals plus noise so the UI can be shown without a radio.
+struct Demo {
+    buf: Vec<f32>,
+    pos: f64,
+    last: std::time::Instant,
+}
+
+impl Demo {
+    fn new() -> Self {
+        let a = psk31::Modulator::new(1000.0)
+            .transmit_text("CQ CQ CQ de W1AW W1AW W1AW pse k\nCQ CQ CQ de W1AW W1AW W1AW pse k\n", 0.30);
+        let b = psk31::Modulator::new(1650.0)
+            .transmit_text("W1AW de K1ABC K1ABC ur 599 599 in Ohio, name John. btu\n", 0.12);
+        let n = a.len().max(b.len()) + 16_000;
+        let mut seed = 99u32;
+        let buf = (0..n)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02;
+                a.get(i).copied().unwrap_or(0.0) + b.get(i).copied().unwrap_or(0.0) + noise
+            })
+            .collect();
+        Self { buf, pos: 0.0, last: std::time::Instant::now() }
+    }
+
+    fn pull(&mut self) -> Vec<f32> {
+        let dt = self.last.elapsed().as_secs_f64();
+        self.last = std::time::Instant::now();
+        let n = (dt * 8000.0) as usize;
+        let out = (0..n).map(|i| self.buf[(self.pos as usize + i) % self.buf.len()]).collect();
+        self.pos = (self.pos + n as f64) % self.buf.len() as f64;
+        out
+    }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Kind {
     Rx,
@@ -106,12 +141,26 @@ pub struct App {
     ptt_on: bool,
     test_ptt: bool,
     notice: Option<String>,
+    demo: Option<Demo>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_style(&cc.egui_ctx);
-        let s: Settings = cc.storage.and_then(|st| eframe::get_value(st, "settings")).unwrap_or_default();
+        let demo = std::env::args().any(|a| a == "--demo");
+        let mut s: Settings = if demo { Settings::default() } else { cc.storage.and_then(|st| eframe::get_value(st, "settings")).unwrap_or_default() };
+        if demo {
+            s.my_call = "W1AW".into();
+            s.his_call = "K1ABC".into();
+            s.my_name = "Hiram".into();
+            s.rig.method = Method::None; // no radio in demo mode...
+            if std::env::args().any(|a| a == "--fake-flex") {
+                // ...unless pointed at examples/fake_flex.rs
+                s.rig = RigCfg { method: Method::Flex, addr: "127.0.0.1:4992".into(), net_audio: false, ..RigCfg::default() };
+            }
+            s.floor_db = -105.0;
+            s.ceil_db = -35.0;
+        }
         let mut audio = Audio::new();
         audio.open_input(&s.input);
         audio.open_output(&s.output);
@@ -123,6 +172,7 @@ impl App {
             Rig::start(s.rig.clone(), net.then(|| audio.io()))
         });
         Self {
+            demo: demo.then(Demo::new),
             rig,
             found: Arc::new(Mutex::new(None)),
             scanning: false,
@@ -222,7 +272,10 @@ impl App {
     }
 
     fn process_audio(&mut self) {
-        let samples: Vec<f32> = std::mem::take(&mut *self.audio.rx.lock().unwrap());
+        let mut samples: Vec<f32> = std::mem::take(&mut *self.audio.rx.lock().unwrap());
+        if let Some(d) = &mut self.demo {
+            samples = d.pull();
+        }
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         self.level = (self.level * 0.9).max(peak);
         let (floor, ceil) = (self.s.floor_db, self.s.ceil_db);
@@ -251,6 +304,9 @@ impl App {
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.demo.is_some() {
+            return; // never overwrite real settings from demo mode
+        }
         eframe::set_value(storage, "settings", &self.s);
     }
 
@@ -281,6 +337,10 @@ impl eframe::App for App {
                     String::new()
                 };
                 ui.label(RichText::new(format!("{:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                if self.s.mode == Mode::Psk31 {
+                    let (txt, col) = if self.psk.locked() { ("• signal", Color32::from_rgb(70, 200, 120)) } else { ("• no signal", Color32::GRAY) };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
                 if let Some(f) = self.rig.as_ref().and_then(|r| r.status().freq_hz) {
                     ui.add_space(14.0);
                     ui.label(
@@ -402,9 +462,9 @@ impl eframe::App for App {
                                     connect = true;
                                 }
                                 if connected {
-                                    ui.colored_label(Color32::from_rgb(70, 200, 120), "● connected");
+                                    ui.colored_label(Color32::from_rgb(70, 200, 120), "• connected");
                                 } else if self.rig.is_some() {
-                                    ui.colored_label(Color32::YELLOW, "● connecting…");
+                                    ui.colored_label(Color32::YELLOW, "• connecting…");
                                 }
                             });
                             if let Some(e) = rig_status.as_ref().and_then(|s| s.error.as_ref()) {
@@ -469,7 +529,7 @@ impl eframe::App for App {
                                         cmds.push(format!("slice tune {} {:.6}", sl.index, khz / 1000.0));
                                     }
                                     ui.horizontal(|ui| {
-                                        for (label, d) in [("−1k", -1.0), ("−100", -0.1), ("+100", 0.1), ("+1k", 1.0)] {
+                                        for (label, d) in [("-1k", -1.0), ("-100", -0.1), ("+100", 0.1), ("+1k", 1.0)] {
                                             if ui.small_button(label).clicked() {
                                                 cmds.push(format!("slice tune {} {:.6}", sl.index, (sl.freq_mhz * 1000.0 + d) / 1000.0));
                                             }
@@ -506,7 +566,7 @@ impl eframe::App for App {
                                     Some(n) if n.ready => {
                                         ui.colored_label(
                                             Color32::from_rgb(70, 200, 120),
-                                            format!("● network audio  RX {} pkts · TX {} pkts", n.rx_packets, n.tx_packets),
+                                            format!("• network audio  RX {} pkts · TX {} pkts", n.rx_packets, n.tx_packets),
                                         );
                                         if n.rx_packets == 0 {
                                             ui.label(
@@ -515,7 +575,7 @@ impl eframe::App for App {
                                         }
                                     }
                                     Some(_) => {
-                                        ui.colored_label(Color32::YELLOW, "● network audio: setting up DAX streams…");
+                                        ui.colored_label(Color32::YELLOW, "• network audio: setting up DAX streams…");
                                     }
                                     None => {
                                         if ui.small_button("Select DAX audio devices").clicked() {

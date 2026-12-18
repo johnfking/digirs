@@ -140,6 +140,9 @@ pub struct Demodulator {
     prev_sym: C32,
     vdec: VaricodeDecoder,
     pub snr_hint: f32,
+    coh: f32,
+    m: C32,
+    locked: bool,
 }
 
 impl Demodulator {
@@ -158,6 +161,9 @@ impl Demodulator {
             prev_sym: C32::new(1.0, 0.0),
             vdec: VaricodeDecoder::new(),
             snr_hint: 0.0,
+            coh: 0.0,
+            m: C32::default(),
+            locked: false,
         }
     }
 
@@ -236,19 +242,44 @@ impl Demodulator {
         let d = s.mul_conj(self.prev_sym);
         self.prev_sym = s;
         let bit = d.re > 0.0;
-        if s.mag() > 1e-4 && self.afc {
+
+        // Signal lock. Squaring the differential phasor maps BPSK's 0/180 degree ambiguity onto one
+        // point, rotated only by the frequency error. Averaging unit vectors of d^2 gives a
+        // concentration |m| near 1 for a real signal (even when off-frequency) and ~0.2 for noise.
+        let n2 = d.re * d.re + d.im * d.im + 1e-12;
+        let u = C32::new((d.re * d.re - d.im * d.im) / n2, 2.0 * d.re * d.im / n2);
+        self.m.re = 0.9 * self.m.re + 0.1 * u.re;
+        self.m.im = 0.9 * self.m.im + 0.1 * u.im;
+        self.coh = self.m.mag();
+        if !self.locked && self.coh > 0.65 {
+            self.locked = true;
+        } else if self.locked && self.coh < 0.5 {
+            self.locked = false;
+            self.vdec = VaricodeDecoder::new();
+        }
+
+        if self.locked && self.afc {
             // decision-directed frequency error (rad per symbol -> Hz)
             let err = if bit { d.arg() } else { wrap_pi(d.arg() - std::f32::consts::PI) };
             self.afc_off += 0.15 * err * BAUD / TAU;
-            self.afc_off = self.afc_off.clamp(-15.0, 15.0);
+            self.afc_off = self.afc_off.clamp(-7.0, 7.0); // lock metric is unambiguous to about +/-7.8 Hz
+        } else if !self.locked {
+            self.afc_off *= 0.98; // drift back to the tuned frequency while there is no signal
         }
-        if let Some(c) = self.vdec.push(bit) {
-            if c == '\r' {
-                // swallow; LF produces the newline
-            } else {
-                text.push(c);
+        let decoded = self.vdec.push(bit);
+        if self.locked {
+            if let Some(c) = decoded {
+                if c != '\r' {
+                    // LF produces the newline
+                    text.push(c);
+                }
             }
         }
+    }
+
+    /// True while a PSK31 signal is being tracked (squelch open).
+    pub fn locked(&self) -> bool {
+        self.locked
     }
 }
 
@@ -316,6 +347,17 @@ mod tests {
     fn clean_loopback() {
         let out = loopback(1000.0, 1000.0, 0.0, 777);
         assert!(out.contains("CQ CQ DE K1ABC K1ABC PSE K"), "got {out:?}");
+    }
+
+    #[test]
+    fn squelch_stays_closed_on_noise() {
+        let mut seed = 777;
+        let noise: Vec<f32> = (0..8000 * 60).map(|_| 0.3 * lcg(&mut seed)).collect();
+        let mut d = Demodulator::new(1000.0);
+        let mut out = String::new();
+        d.process(&noise, &mut out);
+        assert!(out.len() <= 3, "decoded junk from pure noise: {out:?}");
+        assert!(d.afc_offset().abs() < 3.0, "AFC wandered to {}", d.afc_offset());
     }
 
     #[test]

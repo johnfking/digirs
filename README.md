@@ -3,6 +3,14 @@
 A modern, cross-platform (Windows + Linux) digital-mode terminal for ham radio, written in Rust.
 A from-scratch replacement for Fldigi's core workflow, with first-class FlexRadio support.
 
+![DigiRS receiving two BPSK31 signals](docs/screenshot.png)
+
+*Receive view: demo mode (digirs --demo) feeds two synthetic PSK31 signals into the waterfall.*
+
+![FlexRadio controls](docs/flex.png)
+
+*Flex controls against the simulated radio in examples/fake_flex.rs (digirs --demo --fake-flex). Not a real radio.*
+
 ## Features
 - **Modes:** BPSK31 and RTTY (45.45 baud / 170 Hz), receive and transmit
 - **Waterfall:** live, click/drag to tune, PSK31 AFC
