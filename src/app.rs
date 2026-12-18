@@ -34,6 +34,31 @@ impl Mode {
     }
 }
 
+/// HF bands offered as quick-tune buttons: (label, lower edge MHz, upper edge MHz).
+const BANDS: [(&str, f64, f64); 8] = [
+    ("80", 3.5, 4.0),
+    ("40", 7.0, 7.3),
+    ("30", 10.1, 10.15),
+    ("20", 14.0, 14.35),
+    ("17", 18.068, 18.168),
+    ("15", 21.0, 21.45),
+    ("12", 24.89, 24.99),
+    ("10", 28.0, 29.7),
+];
+
+impl Mode {
+    /// Conventional USB dial frequency (MHz) for this mode on each band, in `BANDS` order.
+    /// PSK31 and RTTY follow the usual calling frequencies. Olivia has no single standard: these are the
+    /// commonly used ones, so check the band plan or your net before relying on them.
+    fn dial_mhz(self) -> [f64; 8] {
+        match self {
+            Mode::Psk31 => [3.580, 7.070, 10.142, 14.070, 18.100, 21.070, 24.920, 28.120],
+            Mode::Rtty => [3.580, 7.080, 10.140, 14.080, 18.100, 21.080, 24.920, 28.080],
+            Mode::Olivia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Settings {
     mode: Mode,
@@ -526,11 +551,21 @@ impl eframe::App for App {
                                     let col = if busy { TX_RED } else { Color32::GRAY };
                                     ui.label(RichText::new(format!("Interlock: {}", fx.interlock)).small().color(col));
                                 }
+                                let mode = self.s.mode;
+                                let dials = mode.dial_mhz();
                                 if fx.slices.is_empty() {
                                     ui.label("No slices open.");
-                                    if ui.button("Create slice (14.070 DIGU)").clicked() {
-                                        cmds.push("slice create freq=14.070000 mode=digu".into());
+                                    if ui.button(format!("Create slice ({:.3} DIGU)", dials[3])).clicked() {
+                                        cmds.push(format!("slice create freq={:.6} mode=digu", dials[3]));
                                     }
+                                    ui.label(RichText::new(format!("Or open a slice on a band ({} frequencies)", mode.label())).small().weak());
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (i, (name, _, _)) in BANDS.iter().enumerate() {
+                                            if ui.button(*name).on_hover_text(format!("{:.3} MHz", dials[i])).clicked() {
+                                                cmds.push(format!("slice create freq={:.6} mode=digu", dials[i]));
+                                            }
+                                        }
+                                    });
                                 }
                                 for sl in fx.slices.values() {
                                     ui.separator();
@@ -547,6 +582,18 @@ impl eframe::App for App {
                                     if (r.lost_focus() || r.drag_stopped()) && (khz - sl.freq_mhz * 1000.0).abs() > 1e-6 {
                                         cmds.push(format!("slice tune {} {:.6}", sl.index, khz / 1000.0));
                                     }
+                                    ui.label(RichText::new(format!("Band ({} frequencies)", mode.label())).small().weak());
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (i, (name, lo, hi)) in BANDS.iter().enumerate() {
+                                            let here = sl.freq_mhz >= *lo && sl.freq_mhz <= *hi;
+                                            if ui.selectable_label(here, *name).on_hover_text(format!("{:.3} MHz", dials[i])).clicked() {
+                                                cmds.push(format!("slice tune {} {:.6}", sl.index, dials[i]));
+                                                if !sl.mode.to_ascii_uppercase().starts_with("DIG") {
+                                                    cmds.push(format!("slice set {} mode=digu", sl.index));
+                                                }
+                                            }
+                                        }
+                                    });
                                     ui.horizontal(|ui| {
                                         for (label, d) in [("-1k", -1.0), ("-100", -0.1), ("+100", 0.1), ("+1k", 1.0)] {
                                             if ui.small_button(label).clicked() {
@@ -605,6 +652,10 @@ impl eframe::App for App {
                             });
                         } else if self.rig.is_some() {
                             ui.label(RichText::new("Waiting for radio…").weak());
+                        } else {
+                            card(ui, "FlexRadio", |ui| {
+                                ui.label("Not connected. Press Connect in the Radio card above; frequency, band buttons and slice controls appear here once the radio answers.");
+                            });
                         }
                     }
                     if let Some(r) = &self.rig {
