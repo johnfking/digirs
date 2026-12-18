@@ -30,7 +30,8 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 780.0])
             .with_min_inner_size([860.0, 560.0])
-            .with_title("DigiRS"),
+            .with_title("DigiRS")
+            .with_icon(eframe::egui::IconData { rgba: include_bytes!("../assets/icon-128.rgba").to_vec(), width: 128, height: 128 }),
         ..Default::default()
     };
     eframe::run_native("DigiRS", options, Box::new(|cc| Box::new(app::App::new(cc))))

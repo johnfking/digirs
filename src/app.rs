@@ -439,6 +439,7 @@ pub struct App {
     demo: Option<Demo>,
     /// received audio being recorded to a WAV file (8 kHz), and where the last one went
     recording: Option<Vec<f32>>,
+    logo: Option<egui::TextureHandle>,
     rec_note: String,
 }
 
@@ -493,6 +494,7 @@ impl App {
         Self {
             demo: demo.then(Demo::new),
             recording: None,
+            logo: None,
             rec_note: String::new(),
             rig,
             found: Arc::new(Mutex::new(None)),
@@ -1030,14 +1032,13 @@ impl eframe::App for App {
         // ---------------------------------------------------------- top bar
         egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(PANEL).inner_margin(10.0)).show(ctx, |ui| {
             ui.horizontal(|ui| {
+                let logo = self.logo.get_or_insert_with(|| {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([128, 128], include_bytes!("../assets/icon-128.rgba"));
+                    ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+                });
+                ui.image((logo.id(), egui::vec2(30.0, 30.0)));
                 ui.label(RichText::new("DIGI").strong().size(20.0).color(ACCENT));
                 ui.label(RichText::new("RS").size(20.0).color(Color32::GRAY));
-                ui.add_space(18.0);
-                for m in Mode::ALL {
-                    if ui.selectable_label(self.s.mode == m, RichText::new(self.mode_label(m)).size(14.0)).clicked() {
-                        self.select_mode(m);
-                    }
-                }
                 ui.add_space(18.0);
                 let afc = if self.s.mode == Mode::Psk31 && self.s.afc {
                     format!("  ({:+.1} Hz AFC)", self.psk.afc_offset())
@@ -1135,6 +1136,14 @@ impl eframe::App for App {
                     ui.painter().rect_filled(Rect::from_min_size(r.min, egui::vec2(w, r.height())), 5.0, col);
                     ui.label(RichText::new("IN").small().color(Color32::GRAY));
                 });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for m in Mode::ALL {
+                    if ui.selectable_label(self.s.mode == m, RichText::new(self.mode_label(m)).size(14.0)).clicked() {
+                        self.select_mode(m);
+                    }
+                }
             });
         });
 
