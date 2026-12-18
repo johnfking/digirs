@@ -18,6 +18,7 @@ mod psk31;
 mod rig;
 mod rtty;
 mod thor;
+mod throb;
 mod varicode_table;
 mod waterfall;
 

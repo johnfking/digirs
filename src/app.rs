@@ -5,6 +5,7 @@ use crate::mfsk;
 use crate::olivia;
 use crate::packet;
 use crate::thor;
+use crate::throb;
 use crate::psk31;
 use crate::rig::{self, Method, Rig, RigCfg};
 use crate::rtty;
@@ -33,10 +34,11 @@ pub enum Mode {
     Domino,
     Thor,
     Packet,
+    Throb,
 }
 
 impl Mode {
-    const ALL: [Mode; 9] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet];
+    const ALL: [Mode; 10] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet, Mode::Throb];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -63,6 +65,7 @@ impl Mode {
             Mode::Domino => "DominoEX 16",
             Mode::Thor => "THOR 16",
             Mode::Packet => "Packet 1200",
+            Mode::Throb => "Throb 2",
         }
     }
 }
@@ -126,6 +129,8 @@ impl Mode {
             Mode::Thor => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
             // Packet: 1200 baud on HF is rare; 300 baud HF packet lives around these (USB, check the band plan)
             Mode::Packet => [3.620, 7.103, 10.147, 14.103, 18.105, 21.103, 24.925, 28.103],
+            // Throb activity frequencies (approximate: check the band plan)
+            Mode::Throb => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
             // Olivia and Contestia share their activity frequencies
             Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
         }
@@ -200,6 +205,8 @@ struct Settings {
     #[serde(default)]
     packet: packet::Config,
     #[serde(default)]
+    throb: throb::Config,
+    #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
     #[serde(default)]
@@ -244,6 +251,7 @@ impl Default for Settings {
             domino: dominoex::Config::default(),
             thor: thor::Config::default(),
             packet: packet::Config::default(),
+            throb: throb::Config::default(),
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -321,6 +329,7 @@ pub struct App {
     domino: dominoex::Demodulator,
     thor: thor::Demodulator,
     packet: packet::Demodulator,
+    throb: throb::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -370,6 +379,7 @@ impl App {
                     "domino" | "dominoex" => Mode::Domino,
                     "thor" => Mode::Thor,
                     "packet" => Mode::Packet,
+                    "throb" => Mode::Throb,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -404,6 +414,7 @@ impl App {
             domino: dominoex::Demodulator::new(s.domino, s.freq),
             thor: thor::Demodulator::new(s.thor, s.freq),
             packet: packet::Demodulator::new(s.packet, s.freq),
+            throb: throb::Demodulator::new(s.throb, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -432,6 +443,7 @@ impl App {
             Mode::Domino => self.s.domino.spec().name.to_string(),
             Mode::Thor => self.s.thor.spec().name.to_string(),
             Mode::Packet => self.s.packet.name().to_string(),
+            Mode::Throb => self.s.throb.spec().name.to_string(),
             _ => m.label().to_string(),
         }
     }
@@ -516,6 +528,32 @@ impl App {
                     self.s.cw_wpm = w;
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
+            }
+            Mode::Throb => {
+                let cur = self.s.throb;
+                let mut cfg = cur;
+                egui::ComboBox::from_id_source((scope, "throb_variant"))
+                    .selected_text(throb::SPECS[cfg.index].name)
+                    .show_ui(ui, |ui| {
+                        for (i, sp) in throb::SPECS.iter().enumerate() {
+                            ui.selectable_value(&mut cfg.index, i, sp.name);
+                        }
+                    });
+                if cfg != cur {
+                    self.s.throb = cfg;
+                    self.throb = throb::Demodulator::new(cfg, self.s.freq);
+                }
+                let c = self.s.throb;
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {:.1} symbols/s, {:.0} Hz wide. Very slow. Upper case only. Tune to within about 1 Hz of the other station.",
+                        c.spec().name,
+                        c.symbols_per_second(),
+                        c.bandwidth()
+                    ))
+                    .small()
+                    .weak(),
+                );
             }
             Mode::Packet => {
                 let cur = self.s.packet;
@@ -681,6 +719,7 @@ impl App {
         self.domino.set_freq(self.s.freq);
         self.thor.set_freq(self.s.freq);
         self.packet.set_freq(self.s.freq);
+        self.throb.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -735,6 +774,7 @@ impl App {
             Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Domino => dominoex::Modulator::new(self.s.domino, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Thor => thor::Modulator::new(self.s.thor, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Throb => throb::Modulator::new(self.s.throb, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Packet => packet::Modulator::new(self.s.packet, self.s.freq, &self.s.my_call).transmit_text(&text, self.s.tx_level),
         };
         if self.s.rig.method != Method::None {
@@ -793,6 +833,7 @@ impl App {
                 Mode::Domino => self.domino.process(&samples, &mut out),
                 Mode::Thor => self.thor.process(&samples, &mut out),
                 Mode::Packet => self.packet.process(&samples, &mut out),
+                Mode::Throb => self.throb.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -848,6 +889,10 @@ impl eframe::App for App {
                     } else {
                         ("• no signal".to_string(), Color32::GRAY)
                     };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
+                if self.s.mode == Mode::Throb {
+                    let (txt, col) = if self.throb.locked() { ("• signal".to_string(), Color32::from_rgb(70, 200, 120)) } else { ("• no signal".to_string(), Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
                 }
                 if self.s.mode == Mode::Packet {
@@ -1489,6 +1534,16 @@ impl App {
             }
             Mode::Cw => {
                 let (a, b) = (hz_to_x(f - 50.0), hz_to_x(f + 50.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Throb => {
+                let half = self.s.throb.bandwidth() / 2.0;
+                let (a, b) = (hz_to_x(f - half), hz_to_x(f + half));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,
