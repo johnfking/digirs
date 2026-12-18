@@ -630,7 +630,13 @@ impl App {
                             ui.selectable_value(&mut cfg.shift, sh, format!("{sh}"));
                         }
                     });
-                ui.checkbox(&mut cfg.reverse, "Reverse (swap mark/space)");
+                ui.checkbox(&mut cfg.auto, "Auto-detect polarity (receive)");
+                let label = if cfg.auto { "Reverse (TX, and RX start)" } else { "Reverse (swap mark/space)" };
+                ui.checkbox(&mut cfg.reverse, label);
+                if cfg.auto && self.rtty.locked() {
+                    let txt = if self.rtty.reversed() { "Receiving reversed (swapped mark/space)" } else { "Receiving normal polarity" };
+                    ui.label(RichText::new(txt).small().weak());
+                }
                 if cfg != cur {
                     self.s.rtty = cfg;
                     self.rtty = rtty::Demodulator::new(cfg, self.s.freq);

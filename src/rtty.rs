@@ -12,11 +12,18 @@ pub struct Config {
     /// swap mark and space (for sidebands/rigs that invert the tones)
     #[serde(default)]
     pub reverse: bool,
+    /// listen with both polarities and use whichever frames cleanly (receive only)
+    #[serde(default = "yes")]
+    pub auto: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { baud: 45.45, shift: 170.0, reverse: false }
+        Config { baud: 45.45, shift: 170.0, reverse: false, auto: true }
     }
 }
 
@@ -176,6 +183,11 @@ pub struct Demodulator {
     bit_idx: u32,
     code: u8,
     figs: bool,
+    /// framing score: good frames minus bad ones, decayed (used to pick the polarity)
+    score: f32,
+    /// the opposite-polarity decoder that runs alongside when `cfg.auto` is set
+    alt: Option<Box<Demodulator>>,
+    use_alt: bool,
 }
 
 impl Demodulator {
@@ -200,11 +212,26 @@ impl Demodulator {
             bit_idx: 0,
             code: 0,
             figs: false,
+            score: 0.0,
+            alt: if cfg.auto {
+                Some(Box::new(Demodulator::new(Config { reverse: !cfg.reverse, auto: false, ..cfg }, freq)))
+            } else {
+                None
+            },
+            use_alt: false,
         }
+    }
+
+    /// True when auto-detect has settled on the opposite of the configured polarity.
+    pub fn reversed(&self) -> bool {
+        self.cfg.reverse != self.use_alt
     }
 
     pub fn set_freq(&mut self, f: f32) {
         self.freq = f;
+        if let Some(a) = &mut self.alt {
+            a.set_freq(f);
+        }
     }
 
     /// True while a signal is present (the squelch is open).
@@ -213,6 +240,24 @@ impl Demodulator {
     }
 
     pub fn process(&mut self, samples: &[f32], text: &mut String) {
+        let Some(mut alt) = self.alt.take() else {
+            return self.run(samples, text);
+        };
+        let (mut a, mut b) = (String::new(), String::new());
+        self.run(samples, &mut a);
+        alt.run(samples, &mut b);
+        if self.use_alt {
+            if self.score > alt.score + 3.0 {
+                self.use_alt = false;
+            }
+        } else if alt.score > self.score + 3.0 {
+            self.use_alt = true;
+        }
+        text.push_str(if self.use_alt { &b } else { &a });
+        self.alt = Some(alt);
+    }
+
+    fn run(&mut self, samples: &[f32], text: &mut String) {
         let (fm, fs) = self.cfg.tones(self.freq);
         let wm = TAU * fm / RATE;
         let ws = TAU * fs / RATE;
@@ -263,8 +308,12 @@ impl Demodulator {
                                 }
                             }
                             _ => {
+                                self.score *= 0.98;
                                 if mark {
+                                    self.score += 1.0;
                                     self.emit(text);
+                                } else {
+                                    self.score -= 2.0;
                                 }
                                 self.state = State::Idle;
                                 self.prev_disc = disc;
@@ -328,7 +377,7 @@ mod tests {
                 if shift < 2.0 * baud && baud > 46.0 {
                     continue; // tones closer than 2 baud-widths overlap in the matched filters: not a real-world combination
                 }
-                let cfg = Config { baud, shift, reverse: false };
+                let cfg = Config { baud, shift, reverse: false, auto: false };
                 let mut audio = vec![0.0; 800];
                 audio.extend(Modulator::new(cfg, 1500.0).transmit_text("CQ CQ DE K1ABC", 0.5));
                 audio.extend(vec![0.0; 4000]);
@@ -348,6 +397,21 @@ mod tests {
         let mut out = String::new();
         Demodulator::new(rev, 1500.0).process(&audio, &mut out);
         assert!(out.contains("TEST DE W1AW"), "got {out:?}");
+    }
+
+    #[test]
+    fn auto_detects_polarity() {
+        for tx_rev in [false, true] {
+            let tx = Config { reverse: tx_rev, ..Config::default() };
+            let mut audio = vec![0.0; 800];
+            audio.extend(Modulator::new(tx, 1500.0).transmit_text("RYRYRYRYRY TEST DE W1AW", 0.5));
+            audio.extend(vec![0.0; 4000]);
+            let mut out = String::new();
+            let mut d = Demodulator::new(Config::default(), 1500.0); // auto on, reverse off
+            d.process(&audio, &mut out);
+            assert!(out.contains("TEST DE W1AW"), "tx_rev {tx_rev}: got {out:?}");
+            assert_eq!(d.reversed(), tx_rev);
+        }
     }
 
     #[test]
@@ -412,10 +476,16 @@ mod wavcheck {
             }
         }
         eprintln!("samples {} ({:.1}s) strongest {}", x.len(), x.len() as f32 / RATE, best.0);
+        {
+            let mut d = Demodulator::new(Config::default(), std::env::var("DIGIRS_CENTER").ok().and_then(|v| v.parse().ok()).unwrap_or(best.0));
+            let mut out = String::new();
+            d.process(&x, &mut out);
+            eprintln!("AUTO (reversed={}): {}", d.reversed(), out.replace('\n', "|"));
+        }
         for baud in BAUDS {
             for shift in SHIFTS {
                 for rev in [false, true] {
-                    let cfg = Config { baud, shift, reverse: rev };
+                    let cfg = Config { baud, shift, reverse: rev, auto: false };
                     let mut d = Demodulator::new(cfg, std::env::var("DIGIRS_CENTER").ok().and_then(|v| v.parse().ok()).unwrap_or(best.0));
                     let mut out = String::new();
                     d.process(&x, &mut out);
