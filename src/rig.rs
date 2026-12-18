@@ -268,9 +268,11 @@ mod tests {
                 line.clear();
                 let seq = cmd.split('|').next().unwrap().trim_start_matches('C').to_string();
                 s.write_all(format!("R{seq}|0|\n").as_bytes()).unwrap();
-                if cmd.ends_with("sub slice all") && !sent_status {
+                // like SmartSDR 4.x: the frequency is only reported on (re)subscribe, never after `slice tune`
+                if cmd.ends_with("sub slice all") {
+                    let f = if sent_status { "14.070000" } else { "14.074000" };
                     sent_status = true;
-                    s.write_all(b"S1A2B3C4D|slice 0 in_use=1 RF_frequency=14.074000 mode=DIGU tx=1 active=1\n").unwrap();
+                    s.write_all(format!("S1A2B3C4D|slice 0 in_use=1 RF_frequency={f} mode=DIGU tx=1 active=1\n").as_bytes()).unwrap();
                 }
                 got_tx.send(cmd).unwrap();
             }
@@ -285,11 +287,17 @@ mod tests {
         rig.flex("slice tune 0 14.070000");
         rig.ptt(true);
         rig.ptt(false);
+        let st = wait(&rig, |s| s.freq_hz == Some(14_070_000));
+        assert_eq!(st.freq_hz, Some(14_070_000), "tuned frequency never reached the UI state");
+        rig.flex("transmit set rfpower=40");
+        let st = wait(&rig, |s| s.flex.as_ref().map(|f| f.rfpower == Some(40)).unwrap_or(false));
+        assert_eq!(st.flex.unwrap().rfpower, Some(40), "commanded power must show immediately");
         let cmds: Vec<String> = std::iter::from_fn(|| got_rx.recv_timeout(Duration::from_millis(800)).ok()).collect();
         let body: Vec<&str> = cmds.iter().map(|c| c.split_once('|').unwrap().1).collect();
         assert!(body.contains(&"sub slice all"), "{body:?}");
         let i = body.iter().position(|c| *c == "slice tune 0 14.070000").expect("tune sent");
-        assert_eq!(&body[i + 1..], &["xmit 1", "xmit 0"], "{body:?}");
+        let after: Vec<&str> = body[i + 1..].iter().copied().filter(|c| *c != "sub slice all" && *c != "sub tx all" && !c.starts_with("transmit set")).collect();
+        assert_eq!(after, ["xmit 1", "xmit 0"], "{body:?}");
     }
 }
 
@@ -371,7 +379,17 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
     let mut last_ptt = false;
     let mut dax_slice: Option<u32> = None;
     let mut streams_requested = false;
+    // SmartSDR 4.x does not push RF_frequency after `slice tune`, so re-subscribing is how we learn the
+    // new frequency: shortly after any slice command, and every couple of seconds to follow the radio's own knob.
+    let mut last_resub = std::time::Instant::now();
+    let mut resub_at: Option<std::time::Instant> = None;
     'outer: loop {
+        if resub_at.map(|t| t <= std::time::Instant::now()).unwrap_or(false) || last_resub.elapsed() > Duration::from_secs(2) {
+            resub_at = None;
+            last_resub = std::time::Instant::now();
+            tagged!(Pend::Optional, "sub slice all");
+            tagged!(Pend::Optional, "sub tx all");
+        }
         // outgoing commands from the UI
         loop {
             match rx.try_recv() {
@@ -384,6 +402,17 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
                     }
                 }
                 Ok(Cmd::Flex(c)) => {
+                    // show a commanded value at once; the radio only confirms it on the next re-subscribe
+                    if let Some(v) = c.strip_prefix("transmit set rfpower=").and_then(|v| v.trim().parse().ok()) {
+                        state.rfpower = Some(v);
+                    } else if let Some(v) = c.strip_prefix("transmit set tunepower=").and_then(|v| v.trim().parse().ok()) {
+                        state.tunepower = Some(v);
+                    } else if let Some(v) = c.strip_prefix("transmit set dax=") {
+                        state.dax_tx = Some(v.trim() == "1");
+                    }
+                    if c.starts_with("slice ") || c.starts_with("transmit ") {
+                        resub_at = Some(std::time::Instant::now() + Duration::from_millis(200));
+                    }
                     if let Err(e) = send(&mut w, &c) {
                         set_err(&st, format!("Flex: {e}"));
                     }
