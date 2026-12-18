@@ -10,12 +10,13 @@ pub const NUMTONES: usize = 18;
 pub struct Front {
     ntones: usize,
     n: usize,
-    spaced: usize,
     basetone: usize,
     mix_phase: f64,
     ring: Vec<(f64, f64)>,
     ring_pos: usize,
     twiddle: Vec<(f64, f64)>,
+    /// per-bin rotation across a whole window (1 unless the bin is not a whole number)
+    wrap: Vec<(f64, f64)>,
     bins: Vec<(f64, f64)>,
     sync_avg: Vec<f32>,
     best: usize,
@@ -40,21 +41,28 @@ pub struct Tick<'a> {
 impl Front {
     /// `symlen` samples per symbol; tones are `spaced` FFT bins apart.
     pub fn new(symlen: usize, spaced: usize) -> Self {
-        Self::with_tones(symlen, spaced, NUMTONES)
+        Self::with_tones(symlen, spaced as f64, NUMTONES)
     }
 
-    pub fn with_tones(symlen: usize, spaced: usize, ntones: usize) -> Self {
+    /// `spaced` is the distance between tones in FFT bins of the symbol window (it need not be a whole number).
+    pub fn with_tones(symlen: usize, spaced: f64, ntones: usize) -> Self {
         let basetone = ((1000.0 * symlen as f32 / RATE).round() as usize).max(2);
         let twiddle = (0..ntones)
             .map(|k| {
-                let a = std::f64::consts::TAU * (basetone + k * spaced) as f64 / symlen as f64;
+                let a = std::f64::consts::TAU * (basetone as f64 + k as f64 * spaced) / symlen as f64;
+                (a.cos(), a.sin())
+            })
+            .collect();
+        let wrap = (0..ntones)
+            .map(|k| {
+                let a = std::f64::consts::TAU * (basetone as f64 + k as f64 * spaced);
                 (a.cos(), a.sin())
             })
             .collect();
         Self {
             ntones,
+            wrap,
             n: symlen,
-            spaced,
             basetone,
             mix_phase: 0.0,
             ring: vec![(0.0, 0.0); symlen],
@@ -82,7 +90,6 @@ impl Front {
     pub fn process(&mut self, samples: &[f32], f0: f64, mut sink: impl FnMut(Tick)) {
         let n = self.n;
         let bin_hz = RATE as f64 / n as f64;
-        let _ = self.spaced;
         let w = std::f64::consts::TAU * (f0 - self.basetone as f64 * bin_hz) / RATE as f64;
         for &x in samples {
             let z = (x as f64 * self.mix_phase.cos(), -(x as f64) * self.mix_phase.sin());
@@ -97,8 +104,8 @@ impl Front {
             self.ring_pos = (self.ring_pos + 1) % n;
 
             let mut mx = 0.0f64;
-            for (b, &(wr, wi)) in self.bins.iter_mut().zip(&self.twiddle) {
-                let (ar, ai) = (b.0 + z.0 - old.0, b.1 + z.1 - old.1);
+            for ((b, &(wr, wi)), &(cr, ci)) in self.bins.iter_mut().zip(&self.twiddle).zip(&self.wrap) {
+                let (ar, ai) = (b.0 + z.0 - (old.0 * cr - old.1 * ci), b.1 + z.1 - (old.0 * ci + old.1 * cr));
                 *b = (ar * wr - ai * wi, ar * wi + ai * wr);
                 mx = mx.max(b.0 * b.0 + b.1 * b.1);
             }

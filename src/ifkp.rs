@@ -206,7 +206,7 @@ impl Demodulator {
                 decode[idx] = ch; // the table lists one code twice: the first wins
             }
         }
-        Self { center, front: Front::with_tones(SYMLEN, SPACED, NTONES), decode, prev_tone: None, prev_nibble: 0 }
+        Self { center, front: Front::with_tones(SYMLEN, SPACED as f64, NTONES), decode, prev_tone: None, prev_nibble: 0 }
     }
 
     pub fn set_freq(&mut self, f: f32) {

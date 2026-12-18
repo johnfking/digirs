@@ -7,6 +7,7 @@ mod domino_varicode;
 mod dominoex;
 mod dsp;
 mod fec;
+mod fsq;
 mod ifk;
 mod ifkp;
 mod mfsk;

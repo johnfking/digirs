@@ -2,6 +2,7 @@ use crate::audio::{self, Audio};
 use crate::cw;
 use crate::dominoex;
 use crate::mfsk;
+use crate::fsq;
 use crate::ifkp;
 use crate::navtex;
 use crate::olivia;
@@ -39,10 +40,11 @@ pub enum Mode {
     Throb,
     Navtex,
     Ifkp,
+    Fsq,
 }
 
 impl Mode {
-    const ALL: [Mode; 12] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet, Mode::Throb, Mode::Navtex, Mode::Ifkp];
+    const ALL: [Mode; 13] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet, Mode::Throb, Mode::Navtex, Mode::Ifkp, Mode::Fsq];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -72,6 +74,7 @@ impl Mode {
             Mode::Throb => "Throb 2",
             Mode::Navtex => "NAVTEX / SITOR-B",
             Mode::Ifkp => "IFKP",
+            Mode::Fsq => "FSQ",
         }
     }
 }
@@ -140,6 +143,8 @@ impl Mode {
             // NAVTEX is on 518 / 490 / 4209.5 kHz (4209.5 is the only one in the HF bands this list covers: none), so jump to
             // the nearest ham-band SITOR-B activity instead
             // IFKP calling frequencies (approximate: check the band plan)
+            // FSQ calling frequencies (approximate: check the band plan)
+            Mode::Fsq => [3.5885, 7.0435, 10.1435, 14.0835, 18.1035, 21.0835, 24.9235, 28.0835],
             Mode::Ifkp => [3.5825, 7.0425, 10.1425, 14.0825, 18.1025, 21.0825, 24.9225, 28.0825],
             Mode::Navtex => [3.590, 7.043, 10.140, 14.075, 18.103, 21.075, 24.925, 28.075],
             // Olivia and Contestia share their activity frequencies
@@ -218,6 +223,8 @@ struct Settings {
     #[serde(default)]
     throb: throb::Config,
     #[serde(default)]
+    fsq: fsq::Config,
+    #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
     #[serde(default)]
@@ -263,6 +270,7 @@ impl Default for Settings {
             thor: thor::Config::default(),
             packet: packet::Config::default(),
             throb: throb::Config::default(),
+            fsq: fsq::Config::default(),
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -343,6 +351,7 @@ pub struct App {
     throb: throb::Demodulator,
     navtex: navtex::Demodulator,
     ifkp: ifkp::Demodulator,
+    fsq: fsq::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -395,6 +404,7 @@ impl App {
                     "throb" => Mode::Throb,
                     "navtex" | "sitor" => Mode::Navtex,
                     "ifkp" => Mode::Ifkp,
+                    "fsq" => Mode::Fsq,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -432,6 +442,7 @@ impl App {
             throb: throb::Demodulator::new(s.throb, s.freq),
             navtex: navtex::Demodulator::new(s.freq),
             ifkp: ifkp::Demodulator::new(s.freq),
+            fsq: fsq::Demodulator::new(s.fsq, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -463,6 +474,7 @@ impl App {
             Mode::Throb => self.s.throb.spec().name.to_string(),
             Mode::Navtex => "NAVTEX / SITOR-B".to_string(),
             Mode::Ifkp => "IFKP".to_string(),
+            Mode::Fsq => self.s.fsq.name().to_string(),
             _ => m.label().to_string(),
         }
     }
@@ -547,6 +559,27 @@ impl App {
                     self.s.cw_wpm = w;
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
+            }
+            Mode::Fsq => {
+                let cur = self.s.fsq;
+                let mut cfg = cur;
+                egui::ComboBox::from_id_source((scope, "fsq_speed"))
+                    .selected_text(fsq::SPEEDS[cfg.index].0)
+                    .show_ui(ui, |ui| {
+                        for (i, sp) in fsq::SPEEDS.iter().enumerate() {
+                            ui.selectable_value(&mut cfg.index, i, sp.0);
+                        }
+                    });
+                if cfg != cur {
+                    self.s.fsq = cfg;
+                    self.fsq = fsq::Demodulator::new(cfg, self.s.freq);
+                }
+                let c = self.s.fsq;
+                ui.label(
+                    RichText::new(format!("{}: {:.1} baud, {:.0} Hz wide. Plain chat only (no directed commands or pictures). Messages carry your callsign from Station settings.", c.name(), c.baud(), c.bandwidth()))
+                        .small()
+                        .weak(),
+                );
             }
             Mode::Ifkp => {
                 ui.label(
@@ -759,6 +792,7 @@ impl App {
         self.throb.set_freq(self.s.freq);
         self.navtex.set_freq(self.s.freq);
         self.ifkp.set_freq(self.s.freq);
+        self.fsq.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -813,6 +847,7 @@ impl App {
             Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Domino => dominoex::Modulator::new(self.s.domino, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Thor => thor::Modulator::new(self.s.thor, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Fsq => fsq::Modulator::new(self.s.fsq, self.s.freq, &self.s.my_call).transmit_text(&text, self.s.tx_level),
             Mode::Ifkp => ifkp::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Navtex => navtex::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Throb => throb::Modulator::new(self.s.throb, self.s.freq).transmit_text(&text, self.s.tx_level),
@@ -877,6 +912,7 @@ impl App {
                 Mode::Throb => self.throb.process(&samples, &mut out),
                 Mode::Navtex => self.navtex.process(&samples, &mut out),
                 Mode::Ifkp => self.ifkp.process(&samples, &mut out),
+                Mode::Fsq => self.fsq.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -932,6 +968,10 @@ impl eframe::App for App {
                     } else {
                         ("• no signal".to_string(), Color32::GRAY)
                     };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
+                if self.s.mode == Mode::Fsq {
+                    let (txt, col) = if self.fsq.locked() { ("• signal".to_string(), Color32::from_rgb(70, 200, 120)) } else { ("• no signal".to_string(), Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
                 }
                 if self.s.mode == Mode::Ifkp {
@@ -1585,6 +1625,16 @@ impl App {
             }
             Mode::Cw => {
                 let (a, b) = (hz_to_x(f - 50.0), hz_to_x(f + 50.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Fsq => {
+                let half = self.s.fsq.bandwidth() / 2.0;
+                let (a, b) = (hz_to_x(f - half), hz_to_x(f + half));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,
