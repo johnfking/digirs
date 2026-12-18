@@ -259,6 +259,8 @@ struct Settings {
     /// QPSK (with the K=5 forward error correction) instead of BPSK
     #[serde(default)]
     psk_qpsk: bool,
+    #[serde(default)]
+    psk_robust: bool,
     #[serde(default = "default_wpm")]
     cw_wpm: u32,
     #[serde(default)]
@@ -283,6 +285,17 @@ struct Settings {
 }
 
 impl Settings {
+    /// PSK flavour: 0 = BPSK, 1 = QPSK, 2 = PSKR.
+    fn psk_kind(&self) -> u8 {
+        if self.psk_robust {
+            2
+        } else if self.psk_qpsk {
+            1
+        } else {
+            0
+        }
+    }
+
     fn freq_for(&self, m: Mode) -> f32 {
         self.mode_freqs.get(m.index()).copied().unwrap_or_else(|| m.default_freq())
     }
@@ -316,6 +329,7 @@ impl Default for Settings {
             rtty: rtty::Config::default(),
             psk_speed: 1,
             psk_qpsk: false,
+            psk_robust: false,
             cw_wpm: 20,
             mfsk: mfsk::Config::default(),
             domino: dominoex::Config::default(),
@@ -469,7 +483,7 @@ impl App {
         audio.open_input(&s.input);
         audio.open_output(&s.output);
         audio.open_monitor(s.monitor, &s.monitor_dev);
-        let mut psk = if s.psk_qpsk { psk31::Demodulator::new_qpsk(s.psk_speed, s.freq) } else { psk31::Demodulator::new(s.psk_speed, s.freq) };
+        let mut psk = psk31::make_demod(s.psk_kind(), s.psk_speed, s.freq);
         psk.set_afc(s.afc);
         let rig = (s.rig.ready() && s.rig.auto_connect).then(|| {
             let net = s.rig.method == Method::Flex && s.rig.net_audio;
@@ -522,8 +536,7 @@ impl App {
     /// Label of a mode with its current speed, e.g. "BPSK63" or "RTTY 45".
     fn mode_label(&self, m: Mode) -> String {
         match m {
-            Mode::Psk31 if self.s.psk_qpsk => psk31::qpsk_name(self.s.psk_speed),
-            Mode::Psk31 => psk31::name(self.s.psk_speed),
+            Mode::Psk31 => psk31::kind_name(self.s.psk_kind(), self.s.psk_speed),
             Mode::Rtty => format!("RTTY {}", self.s.rtty.baud as u32),
             Mode::Mfsk => self.s.mfsk.spec().name.to_string(),
             Mode::Domino => self.s.domino.spec().name.to_string(),
@@ -561,29 +574,42 @@ impl App {
         }
         match m {
             Mode::Psk31 => {
-                let (cur, cur_q) = (self.s.psk_speed, self.s.psk_qpsk);
-                let (mut sp, mut q) = (cur, cur_q);
+                let cur = (self.s.psk_speed, self.s.psk_kind());
+                let (mut sp, mut kind) = cur;
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut q, false, "BPSK");
-                    ui.selectable_value(&mut q, true, "QPSK");
+                    ui.selectable_value(&mut kind, 0u8, "BPSK");
+                    ui.selectable_value(&mut kind, 1u8, "QPSK");
+                    ui.selectable_value(&mut kind, 2u8, "PSKR");
                 });
+                if kind != cur.1 {
+                    sp = psk31::fit_speed(kind, sp);
+                }
                 egui::ComboBox::from_id_source((scope, "psk_speed"))
-                    .selected_text(format!("{} ({:.0} baud)", if q { psk31::qpsk_name(sp) } else { psk31::name(sp) }, psk31::baud(sp)))
+                    .selected_text(format!("{} ({:.0} baud)", psk31::kind_name(kind, sp), psk31::baud(sp)))
                     .show_ui(ui, |ui| {
-                        for v in psk31::SPEEDS {
-                            ui.selectable_value(&mut sp, v, if q { psk31::qpsk_name(v) } else { psk31::name(v) });
+                        for &v in psk31::speeds_for(kind) {
+                            ui.selectable_value(&mut sp, v, psk31::kind_name(kind, v));
                         }
                     });
-                if sp != cur || q != cur_q {
+                if (sp, kind) != cur {
                     self.s.psk_speed = sp;
-                    self.s.psk_qpsk = q;
-                    self.psk = if q { psk31::Demodulator::new_qpsk(sp, self.s.freq) } else { psk31::Demodulator::new(sp, self.s.freq) };
+                    self.s.psk_qpsk = kind == 1;
+                    self.s.psk_robust = kind == 2;
+                    self.psk = psk31::make_demod(kind, sp, self.s.freq);
                     self.psk.set_afc(self.s.afc);
                 }
                 if ui.checkbox(&mut self.s.afc, "AFC (follows drifting signals)").changed() {
                     self.psk.set_afc(self.s.afc);
                 }
-                ui.label(RichText::new(if self.s.psk_qpsk { "QPSK adds error correction (a few dB better than BPSK at the same speed) but needs correct tuning." } else { "One carrier; faster speeds need a stronger, cleaner signal." }).small().weak());
+                ui.label(
+                    RichText::new(match self.s.psk_kind() {
+                        1 => "QPSK adds error correction (a few dB better than BPSK at the same speed) but needs correct tuning.",
+                        2 => "PSKR: BPSK with strong error correction and interleaving. Slower to start (it needs a moment to fill its buffers) but copes with noise and fading far better than plain BPSK.",
+                        _ => "One carrier; faster speeds need a stronger, cleaner signal.",
+                    })
+                    .small()
+                    .weak(),
+                );
             }
             Mode::Rtty => {
                 let cur = self.s.rtty;
@@ -896,8 +922,7 @@ impl App {
             return;
         }
         let mut audio = match self.s.mode {
-            Mode::Psk31 if self.s.psk_qpsk => psk31::Modulator::new_qpsk(self.s.psk_speed, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Psk31 => psk31::Modulator::new(self.s.psk_speed, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Psk31 => psk31::make_mod(self.s.psk_kind(), self.s.psk_speed, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Rtty => rtty::Modulator::new(self.s.rtty, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
             Mode::Contestia => olivia::Modulator::new(self.s.contestia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),

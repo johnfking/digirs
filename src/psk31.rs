@@ -2,7 +2,8 @@
 //! BPSK63/125/250 are the same signal at 2x/4x/8x the symbol rate (`speed` = 1, 2, 4, 8).
 
 use crate::dsp::{C32, RATE, TAU};
-use crate::fec::{Encoder as ConvEncoder, Viterbi};
+use crate::fec::{Encoder as ConvEncoder, Interleaver, Viterbi, K7};
+use crate::mfsk_varicode::VARICODE as MFSK_VARICODE;
 
 /// QPSK uses the K=5 convolutional code of G3PLX's QPSK31 (polynomials 0x17 and 0x19).
 const QPSK_CODE: (usize, u32, u32) = (5, 0x17, 0x19);
@@ -10,7 +11,9 @@ const QPSK_TRACE: usize = 60;
 use crate::varicode_table::VARICODE;
 
 /// Speed multipliers offered: 1 = BPSK31, 2 = BPSK63, 4 = BPSK125, 8 = BPSK250.
-pub const SPEEDS: [u32; 4] = [1, 2, 4, 8];
+pub const SPEEDS: [u32; 5] = [1, 2, 4, 8, 16];
+/// Speeds that have a robust (PSKR) variant: PSK63F, PSK125R, PSK250R, PSK500R.
+pub const PSKR_SPEEDS: [u32; 4] = [2, 4, 8, 16];
 const SUB: usize = 16; // sub-blocks per symbol for timing recovery
 
 pub fn baud(speed: u32) -> f32 {
@@ -27,13 +30,74 @@ pub fn name(speed: u32) -> String {
         2 => "BPSK63",
         4 => "BPSK125",
         8 => "BPSK250",
+        16 => "BPSK500",
         _ => "BPSK31",
     }
     .to_string()
 }
 
+/// Robust variant name: PSK63F, PSK125R, PSK250R, PSK500R.
+pub fn pskr_name(speed: u32) -> String {
+    match speed {
+        2 => "PSK63F",
+        4 => "PSK125R",
+        8 => "PSK250R",
+        _ => "PSK500R",
+    }
+    .to_string()
+}
+
+/// (interleaver depth, DCD/preamble length in bits) for the robust modes. PSK63F has no interleaver.
+fn pskr_params(speed: u32) -> (usize, usize) {
+    match speed {
+        0..=2 => (0, 64),
+        3..=4 => (40, 128),
+        5..=8 => (80, 256),
+        _ => (160, 512),
+    }
+}
+
+/// 0 = BPSK, 1 = QPSK (up to 250 baud), 2 = robust PSKR (63F / 125R / 250R / 500R).
+pub fn speeds_for(kind: u8) -> &'static [u32] {
+    match kind {
+        1 => &SPEEDS[..4],
+        2 => &PSKR_SPEEDS,
+        _ => &SPEEDS,
+    }
+}
+
+pub fn kind_name(kind: u8, speed: u32) -> String {
+    match kind {
+        1 => qpsk_name(speed),
+        2 => pskr_name(speed),
+        _ => name(speed),
+    }
+}
+
+/// Nearest speed that exists for `kind`.
+pub fn fit_speed(kind: u8, speed: u32) -> u32 {
+    let l = speeds_for(kind);
+    *l.iter().min_by_key(|&&v| (v as i32 - speed as i32).abs()).unwrap()
+}
+
+pub fn make_demod(kind: u8, speed: u32, freq: f32) -> Demodulator {
+    match kind {
+        1 => Demodulator::new_qpsk(speed, freq),
+        2 => Demodulator::new_pskr(speed, freq),
+        _ => Demodulator::new(speed, freq),
+    }
+}
+
+pub fn make_mod(kind: u8, speed: u32, freq: f32) -> Modulator {
+    match kind {
+        1 => Modulator::new_qpsk(speed, freq),
+        2 => Modulator::new_pskr(speed, freq),
+        _ => Modulator::new(speed, freq),
+    }
+}
+
 fn sps(speed: u32) -> usize {
-    256 / speed.clamp(1, 8) as usize
+    256 / speed.clamp(1, 16) as usize
 }
 
 // ---------------------------------------------------------------- varicode
@@ -107,11 +171,19 @@ pub struct Modulator {
     phase: f32,
     cur: f32, // current symbol phasor sign (+1/-1)
     qpsk: Option<(ConvEncoder, (f32, f32))>,
+    pskr: Option<(ConvEncoder, Option<Interleaver>, usize)>,
 }
 
 impl Modulator {
     pub fn new(speed: u32, freq: f32) -> Self {
-        Self { sps: sps(speed), freq, phase: 0.0, cur: 1.0, qpsk: None }
+        Self { sps: sps(speed), freq, phase: 0.0, cur: 1.0, qpsk: None, pskr: None }
+    }
+
+    /// Robust mode: MFSK varicode, K=7 rate-1/2 FEC and an interleaver, BPSK on the air.
+    pub fn new_pskr(speed: u32, freq: f32) -> Self {
+        let (depth, dcd) = pskr_params(speed);
+        let inlv = (depth > 0).then(|| Interleaver::new(2, depth, true));
+        Self { pskr: Some((ConvEncoder::new(K7), inlv, dcd)), ..Self::new(speed, freq) }
     }
 
     pub fn new_qpsk(speed: u32, freq: f32) -> Self {
@@ -161,8 +233,51 @@ impl Modulator {
         }
     }
 
+    fn transmit_pskr(&mut self, text: &str, amp: f32) -> Vec<f32> {
+        let (_, _, dcd) = {
+            let p = self.pskr.as_ref().unwrap();
+            (0, 0, p.2)
+        };
+        let mut data: Vec<bool> = Vec::new();
+        for _ in 0..dcd / 2 {
+            data.extend([true, false]); // primes the encoder and lets the receiver find the signal
+        }
+        let mut chars = vec![0u8]; // NUL marks the start of the first character
+        chars.extend(text.bytes().filter(|&b| b != b'\r' && b < 128));
+        for c in chars {
+            data.extend(MFSK_VARICODE[c as usize].bytes().map(|b| b == b'1'));
+        }
+        for _ in 0..dcd / 2 {
+            data.extend([true, true]); // flushes the encoder and interleaver
+        }
+        let mut sym_bits: Vec<bool> = Vec::with_capacity(data.len() * 2);
+        {
+            let (enc, inlv, _) = self.pskr.as_mut().unwrap();
+            for b in data {
+                let mut v = enc.encode(b);
+                if let Some(il) = inlv.as_mut() {
+                    v = il.bits(v);
+                }
+                sym_bits.push(v & 1 != 0);
+                sym_bits.push(v & 2 != 0);
+            }
+        }
+        let mut out = Vec::with_capacity(sym_bits.len() * self.sps);
+        self.modulate(&sym_bits, amp, &mut out);
+        self.modulate(&[false; 4], amp, &mut out);
+        let n = out.len();
+        let fade = (self.sps * 2).min(n);
+        for i in 0..fade {
+            out[n - 1 - i] *= i as f32 / fade as f32;
+        }
+        out
+    }
+
     /// Full transmission: preamble of reversals, text, postamble, then a short tail.
     pub fn transmit_text(&mut self, text: &str, amp: f32) -> Vec<f32> {
+        if self.pskr.is_some() {
+            return self.transmit_pskr(text, amp);
+        }
         let mut bits = Vec::new();
         bits.extend(std::iter::repeat(false).take(32));
         for c in text.bytes() {
@@ -198,6 +313,7 @@ impl Modulator {
 
 pub struct Demodulator {
     qdec: Option<Viterbi>,
+    pskr: Option<PskrRx>,
     /// QPSK: bits decoded since the signal appeared (the first ones are junk while the decoder settles)
     qbits: usize,
     speed: u32,
@@ -222,9 +338,10 @@ pub struct Demodulator {
 
 impl Demodulator {
     pub fn new(speed: u32, freq: f32) -> Self {
-        let speed = speed.clamp(1, 8);
+        let speed = speed.clamp(1, 16);
         Self {
             qdec: None,
+            pskr: None,
             qbits: 0,
             speed,
             blk: sps(speed) / SUB,
@@ -249,6 +366,10 @@ impl Demodulator {
 
     pub fn new_qpsk(speed: u32, freq: f32) -> Self {
         Self { qdec: Some(Viterbi::new(QPSK_CODE, QPSK_TRACE)), ..Self::new(speed, freq) }
+    }
+
+    pub fn new_pskr(speed: u32, freq: f32) -> Self {
+        Self { pskr: Some(PskrRx::new(speed)), ..Self::new(speed, freq) }
     }
 
     pub fn set_freq(&mut self, f: f32) {
@@ -349,6 +470,9 @@ impl Demodulator {
             if let Some(v) = self.qdec.as_mut() {
                 v.reset();
             }
+            if let Some(p) = self.pskr.as_mut() {
+                p.reset();
+            }
         }
 
         if self.locked && self.afc {
@@ -369,6 +493,13 @@ impl Demodulator {
             self.afc_off *= 0.98; // drift back to the tuned frequency while there is no signal
         }
 
+        if let Some(p) = self.pskr.as_mut() {
+            if self.locked {
+                let soft = (128.0 + 127.0 * d.re / (d.mag() + 1e-12)).clamp(0.0, 255.0) as u8;
+                p.symbol(soft, text);
+            }
+            return;
+        }
         let decoded = if let Some(v) = self.qdec.as_mut() {
             // This code's baseband is the conjugate of the transmitted phasor, so the step is -arg(d).
             let ang = (-d.arg()).rem_euclid(TAU);
@@ -400,6 +531,86 @@ impl Demodulator {
     /// True while a PSK31 signal is being tracked (squelch open).
     pub fn locked(&self) -> bool {
         self.locked
+    }
+}
+
+/// Receive side of the robust modes: two decoders one symbol apart (the pairing of symbols into
+/// encoder outputs is unknown), the better of the two supplies the text.
+struct PskrRx {
+    inlv: [Option<Interleaver>; 2],
+    dec: [Viterbi; 2],
+    met: [f32; 2],
+    shreg: [u32; 2],
+    pair: [u8; 2],
+    state: usize,
+    armed: bool,
+    pending: String,
+    codes: std::collections::HashMap<(u32, u32), u8>,
+    speed: u32,
+}
+
+impl PskrRx {
+    fn new(speed: u32) -> Self {
+        let (depth, _) = pskr_params(speed);
+        let mk = || (depth > 0).then(|| Interleaver::new(2, depth, false));
+        let mut codes = std::collections::HashMap::new();
+        for (i, v) in MFSK_VARICODE.iter().enumerate() {
+            codes.insert((v.len() as u32, u32::from_str_radix(v, 2).unwrap()), i as u8);
+        }
+        Self { inlv: [mk(), mk()], dec: [Viterbi::new(K7, 45), Viterbi::new(K7, 45)], met: [0.0; 2], shreg: [1; 2], pair: [128; 2], state: 0, armed: false, pending: String::new(), codes, speed }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.speed);
+    }
+
+    fn symbol(&mut self, soft: u8, text: &mut String) {
+        self.pair[1] = self.pair[0];
+        self.pair[0] = soft;
+        let k = self.state;
+        self.state ^= 1;
+        let mut two = [self.pair[0], self.pair[1]];
+        if let Some(il) = self.inlv[k].as_mut() {
+            il.symbols(&mut two);
+        }
+        two.swap(0, 1);
+        let (bit, met) = self.dec[k].decode(two);
+        self.met[k] += (met as f32 - self.met[k]) / 20.0;
+        self.shreg[k] = (self.shreg[k] << 1) | bit as u32;
+        if self.shreg[k] & 7 == 1 {
+            let code = self.shreg[k] >> 1;
+            self.shreg[k] = 1;
+            let len = 32 - code.leading_zeros();
+            if let Some(&c) = self.codes.get(&(len, code)) {
+                // only the better decoder speaks
+                if self.met[k] >= self.met[1 - k] {
+                    self.character(c, text);
+                }
+            }
+        }
+    }
+
+    fn character(&mut self, c: u8, text: &mut String) {
+        if c == 0 {
+            // NUL follows the preamble: anything decoded before it was the decoders settling
+            self.armed = true;
+            self.pending.clear();
+            return;
+        }
+        if c == b'\r' {
+            return;
+        }
+        if self.armed {
+            text.push(c as char);
+        } else {
+            // joined in the middle of a message: no NUL to wait for, so trust it after a few characters
+            self.pending.push(c as char);
+            if self.pending.len() >= 12 {
+                self.armed = true;
+                text.push_str(&self.pending);
+                self.pending.clear();
+            }
+        }
     }
 }
 
@@ -470,7 +681,7 @@ mod tests {
     #[test]
     fn names() {
         let n: Vec<String> = SPEEDS.iter().map(|&s| name(s)).collect();
-        assert_eq!(n, ["BPSK31", "BPSK63", "BPSK125", "BPSK250"]);
+        assert_eq!(n, ["BPSK31", "BPSK63", "BPSK125", "BPSK250", "BPSK500"]);
     }
 
     #[test]
@@ -490,6 +701,50 @@ mod tests {
             let out = loopback_at(sp, 1000.0, 1000.0 + off, 0.3, 1234);
             assert!(out.contains("K1ABC K1ABC"), "{} +{off} Hz: got {out:?}", name(sp));
         }
+    }
+
+    fn pskr_run(speed: u32, tx: f32, rx: f32, noise: f32, lead: usize, seed: u32) -> String {
+        let msg = "CQ CQ DE K1ABC K1ABC PSE K";
+        let mut m = Modulator::new_pskr(speed, tx);
+        let mut audio = vec![0.0f32; lead];
+        audio.extend(m.transmit_text(msg, 0.5));
+        audio.extend(vec![0.0; 4000]);
+        let mut s = seed;
+        for a in audio.iter_mut() {
+            *a += noise * lcg(&mut s);
+        }
+        let mut d = Demodulator::new_pskr(speed, rx);
+        let mut out = String::new();
+        d.process(&audio, &mut out);
+        out
+    }
+
+    #[test]
+    fn pskr_clean_all_speeds() {
+        for &sp in &PSKR_SPEEDS {
+            let out = pskr_run(sp, 1000.0, 1000.0, 0.0, 777, 1);
+            assert!(out.contains("CQ CQ DE K1ABC K1ABC PSE K"), "{}: got {out:?}", pskr_name(sp));
+        }
+    }
+
+    #[test]
+    fn pskr_noise_offset_and_start() {
+        for &sp in &PSKR_SPEEDS {
+            for lead in [0usize, 1234] {
+                let out = pskr_run(sp, 1000.0, 1000.0 + 2.0 * sp as f32, 0.5 / (sp as f32).sqrt().max(1.0), lead, 7 + sp);
+                assert!(out.contains("K1ABC K1ABC"), "{} lead {lead}: got {out:?}", pskr_name(sp));
+            }
+        }
+    }
+
+    #[test]
+    fn pskr_squelch_stays_closed_on_noise() {
+        let mut seed = 99;
+        let noise: Vec<f32> = (0..8000 * 40).map(|_| 0.3 * lcg(&mut seed)).collect();
+        let mut d = Demodulator::new_pskr(4, 1000.0);
+        let mut out = String::new();
+        d.process(&noise, &mut out);
+        assert!(out.len() <= 3, "decoded junk from pure noise: {out:?}");
     }
 
     #[test]
@@ -539,7 +794,7 @@ mod tests {
 
     #[test]
     fn qpsk_clean_all_speeds() {
-        for &sp in &SPEEDS {
+        for &sp in speeds_for(1) {
             let out = qpsk_loop(sp, 1000.0, 1000.0, 0.0, 777);
             assert!(out.contains("CQ CQ DE K1ABC K1ABC PSE K"), "{} clean: got {out:?}", qpsk_name(sp));
         }
@@ -547,7 +802,7 @@ mod tests {
 
     #[test]
     fn qpsk_noise_and_offset() {
-        for &sp in &SPEEDS {
+        for &sp in speeds_for(1) {
             let out = qpsk_loop(sp, 1000.0, 1000.0, 0.15 / (sp as f32).sqrt(), 1234);
             assert!(out.contains("K1ABC K1ABC"), "{} noisy: got {out:?}", qpsk_name(sp));
             let off = 2.0 * sp as f32;
