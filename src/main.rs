@@ -1,0 +1,23 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod dsp;
+mod flex;
+mod netaudio;
+mod psk31;
+mod rig;
+mod rtty;
+mod varicode_table;
+mod waterfall;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([860.0, 560.0])
+            .with_title("DigiRS"),
+        ..Default::default()
+    };
+    eframe::run_native("DigiRS", options, Box::new(|cc| Box::new(app::App::new(cc))))
+}

@@ -1,0 +1,332 @@
+//! BPSK31 modulator and demodulator (8 kHz internal rate, 256 samples/symbol).
+
+use crate::dsp::{C32, RATE, TAU};
+use crate::varicode_table::VARICODE;
+
+pub const BAUD: f32 = 31.25;
+const SPS: usize = 256; // samples per symbol at 8 kHz
+const SUB: usize = 16; // sub-blocks per symbol for timing recovery
+const BLK: usize = SPS / SUB;
+
+// ---------------------------------------------------------------- varicode
+
+pub fn encode_char(c: u8, out: &mut Vec<bool>) {
+    if c >= 128 {
+        return;
+    }
+    for b in VARICODE[c as usize].bytes() {
+        out.push(b == b'1');
+    }
+    out.push(false);
+    out.push(false);
+}
+
+pub struct VaricodeDecoder {
+    acc: u16,
+    zeros: u8,
+    len: u8,
+}
+
+impl VaricodeDecoder {
+    pub fn new() -> Self {
+        Self { acc: 0, zeros: 0, len: 0 }
+    }
+
+    pub fn push(&mut self, bit: bool) -> Option<char> {
+        if !bit {
+            self.zeros += 1;
+            if self.zeros >= 2 {
+                // end of character
+                let r = if self.len > 0 { self.lookup() } else { None };
+                self.acc = 0;
+                self.len = 0;
+                self.zeros = 2;
+                return r;
+            }
+            self.acc = (self.acc << 1) | 0;
+            self.len = self.len.saturating_add(1);
+            None
+        } else {
+            self.zeros = 0;
+            self.acc = (self.acc << 1) | 1;
+            self.len = self.len.saturating_add(1);
+            if self.len > 12 {
+                self.acc = 0;
+                self.len = 0;
+            }
+            None
+        }
+    }
+
+    fn lookup(&self) -> Option<char> {
+        // Strip the trailing single zero that preceded the 00 terminator.
+        let len = self.len.checked_sub(1)?;
+        let code = self.acc >> 1;
+        for (i, s) in VARICODE.iter().enumerate() {
+            if s.len() as u8 == len && u16::from_str_radix(s, 2).ok()? == code {
+                return Some(i as u8 as char);
+            }
+        }
+        None
+    }
+}
+
+// --------------------------------------------------------------- modulator
+
+pub struct Modulator {
+    freq: f32,
+    phase: f32,
+    cur: f32, // current symbol phasor sign (+1/-1)
+}
+
+impl Modulator {
+    pub fn new(freq: f32) -> Self {
+        Self { freq, phase: 0.0, cur: 1.0 }
+    }
+
+    /// Modulate a bit stream (true = no phase change, false = reversal).
+    pub fn modulate(&mut self, bits: &[bool], amp: f32, out: &mut Vec<f32>) {
+        let w = TAU * self.freq / RATE;
+        for &bit in bits {
+            let next = if bit { self.cur } else { -self.cur };
+            for i in 0..SPS {
+                let c = (std::f32::consts::PI * i as f32 / SPS as f32).cos();
+                let a = 0.5 * (1.0 + c) * self.cur + 0.5 * (1.0 - c) * next;
+                out.push(amp * a * self.phase.cos());
+                self.phase += w;
+                if self.phase > TAU {
+                    self.phase -= TAU;
+                }
+            }
+            self.cur = next;
+        }
+    }
+
+    /// Full transmission: preamble of reversals, text, postamble, then a short tail.
+    pub fn transmit_text(&mut self, text: &str, amp: f32) -> Vec<f32> {
+        let mut bits = Vec::new();
+        bits.extend(std::iter::repeat(false).take(32));
+        for c in text.bytes() {
+            encode_char(c, &mut bits);
+        }
+        bits.extend(std::iter::repeat(false).take(16));
+        let mut out = Vec::with_capacity(bits.len() * SPS);
+        self.modulate(&bits, amp, &mut out);
+        // short tail of reversals (decodes to nothing) then fade out to avoid a key click
+        let tail = vec![false; 4];
+        self.modulate(&tail, amp, &mut out);
+        let n = out.len();
+        for i in 0..SPS * 2 {
+            let k = n - 1 - i;
+            out[k] *= i as f32 / (SPS * 2) as f32;
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------- demodulator
+
+pub struct Demodulator {
+    freq: f32,
+    afc: bool,
+    afc_off: f32,
+    phase: f32,
+    acc: C32,
+    nacc: usize,
+    blocks: [C32; SUB],
+    blk_idx: usize,
+    env: [f32; SUB],
+    tb: usize,
+    prev_sym: C32,
+    vdec: VaricodeDecoder,
+    pub snr_hint: f32,
+}
+
+impl Demodulator {
+    pub fn new(freq: f32) -> Self {
+        Self {
+            freq,
+            afc: true,
+            afc_off: 0.0,
+            phase: 0.0,
+            acc: C32::default(),
+            nacc: 0,
+            blocks: [C32::default(); SUB],
+            blk_idx: 0,
+            env: [0.0; SUB],
+            tb: 0,
+            prev_sym: C32::new(1.0, 0.0),
+            vdec: VaricodeDecoder::new(),
+            snr_hint: 0.0,
+        }
+    }
+
+    pub fn set_freq(&mut self, f: f32) {
+        self.freq = f;
+        self.afc_off = 0.0;
+    }
+
+    pub fn set_afc(&mut self, on: bool) {
+        self.afc = on;
+        if !on {
+            self.afc_off = 0.0;
+        }
+    }
+
+    pub fn afc_offset(&self) -> f32 {
+        self.afc_off
+    }
+
+    pub fn process(&mut self, samples: &[f32], text: &mut String) {
+        for &x in samples {
+            let w = TAU * (self.freq + self.afc_off) / RATE;
+            self.acc.re += x * self.phase.cos();
+            self.acc.im -= x * self.phase.sin();
+            self.phase += w;
+            if self.phase > TAU {
+                self.phase -= TAU;
+            }
+            self.nacc += 1;
+            if self.nacc == BLK {
+                let z = self.acc;
+                self.acc = C32::default();
+                self.nacc = 0;
+                self.block(z, text);
+            }
+        }
+    }
+
+    fn block(&mut self, z: C32, text: &mut String) {
+        let k = self.blk_idx;
+        self.blocks[k] = z;
+        self.env[k] = 0.98 * self.env[k] + 0.02 * z.mag();
+        self.blk_idx = (k + 1) % SUB;
+
+        // Envelope minimum marks the middle of a reversal interval. The boundary
+        // (best sampling point) is half a symbol later; when we finish block `b`
+        // the last SUB blocks span exactly boundary-to-boundary.
+        // 3-tap smoothed score per sub-block position; hysteresis stops the timing
+        // from hopping between neighbouring positions in noise.
+        let mut score = [0.0f32; SUB];
+        let mut max = 0.0f32;
+        for i in 0..SUB {
+            score[i] = self.env[(i + SUB - 1) % SUB] + 2.0 * self.env[i] + self.env[(i + 1) % SUB];
+            max = max.max(score[i]);
+        }
+        let mut cand = self.tb;
+        for i in 0..SUB {
+            if score[i] < score[cand] {
+                cand = i;
+            }
+        }
+        if cand != self.tb && score[cand] < 0.85 * score[self.tb] {
+            self.tb = cand;
+        }
+        let b = self.tb;
+        self.snr_hint = if max > 0.0 { 1.0 - score[b] / max } else { 0.0 };
+        if k != b {
+            return;
+        }
+        // Window centred on a boundary: blocks b+1 .. b+SUB (all of them, ring order).
+        let mut s = C32::default();
+        for z in self.blocks.iter() {
+            s.re += z.re;
+            s.im += z.im;
+        }
+        let d = s.mul_conj(self.prev_sym);
+        self.prev_sym = s;
+        let bit = d.re > 0.0;
+        if s.mag() > 1e-4 && self.afc {
+            // decision-directed frequency error (rad per symbol -> Hz)
+            let err = if bit { d.arg() } else { wrap_pi(d.arg() - std::f32::consts::PI) };
+            self.afc_off += 0.15 * err * BAUD / TAU;
+            self.afc_off = self.afc_off.clamp(-15.0, 15.0);
+        }
+        if let Some(c) = self.vdec.push(bit) {
+            if c == '\r' {
+                // swallow; LF produces the newline
+            } else {
+                text.push(c);
+            }
+        }
+    }
+}
+
+fn wrap_pi(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += TAU;
+    }
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    }
+
+    #[test]
+    fn varicode_table_is_valid() {
+        for (i, s) in VARICODE.iter().enumerate() {
+            assert!(s.starts_with('1') && s.ends_with('1'), "code {i}");
+            assert!(!s.contains("00"), "code {i}");
+        }
+        let mut v: Vec<_> = VARICODE.to_vec();
+        v.sort();
+        v.dedup();
+        assert_eq!(v.len(), 128);
+    }
+
+    #[test]
+    fn varicode_roundtrip() {
+        let msg = "CQ CQ de W1AW K\nHello, World! 73";
+        let mut bits = vec![false; 8];
+        for c in msg.bytes() {
+            encode_char(c, &mut bits);
+        }
+        bits.extend([false; 4]);
+        let mut d = VaricodeDecoder::new();
+        let s: String = bits.iter().filter_map(|&b| d.push(b)).collect();
+        assert_eq!(s.replace('\r', ""), msg);
+    }
+
+    fn loopback(tx_freq: f32, rx_freq: f32, noise: f32, lead: usize) -> String {
+        let msg = "CQ CQ DE K1ABC K1ABC PSE K";
+        let mut m = Modulator::new(tx_freq);
+        let mut audio = vec![0.0f32; lead];
+        audio.extend(m.transmit_text(msg, 0.5));
+        audio.extend(vec![0.0; 2000]);
+        let mut seed = 12345;
+        for a in audio.iter_mut() {
+            *a += noise * lcg(&mut seed);
+        }
+        let mut d = Demodulator::new(rx_freq);
+        let mut out = String::new();
+        d.process(&audio, &mut out);
+        out
+    }
+
+    #[test]
+    fn clean_loopback() {
+        let out = loopback(1000.0, 1000.0, 0.0, 777);
+        assert!(out.contains("CQ CQ DE K1ABC K1ABC PSE K"), "got {out:?}");
+    }
+
+    #[test]
+    fn heavy_noise() {
+        let out = loopback(1000.0, 1000.0, 1.0, 1234);
+        assert!(out.contains("CQ CQ DE K1ABC K1ABC PSE K"), "got {out:?}");
+    }
+
+    #[test]
+    fn offset_and_noise() {
+        let out = loopback(1000.0, 1004.0, 0.4, 1234);
+        assert!(out.contains("K1ABC K1ABC"), "got {out:?}");
+    }
+}

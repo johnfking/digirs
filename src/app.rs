@@ -1,0 +1,845 @@
+use crate::audio::{self, Audio};
+use crate::psk31;
+use crate::rig::{self, Method, Rig, RigCfg};
+use crate::rtty;
+use crate::waterfall::{self, Waterfall, BINS, MAX_HZ};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions};
+use serde::{Deserialize, Serialize};
+use crate::flex::{self, Found};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const ACCENT: Color32 = Color32::from_rgb(70, 160, 255);
+const TX_RED: Color32 = Color32::from_rgb(255, 80, 80);
+const TX_TEXT: Color32 = Color32::from_rgb(255, 190, 110);
+const RX_TEXT: Color32 = Color32::from_rgb(205, 225, 245);
+const PANEL: Color32 = Color32::from_rgb(16, 19, 27);
+const CARD: Color32 = Color32::from_rgb(24, 28, 39);
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Mode {
+    Psk31,
+    Rtty,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Psk31 => "BPSK31",
+            Mode::Rtty => "RTTY 45",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Settings {
+    mode: Mode,
+    freq: f32,
+    my_call: String,
+    my_name: String,
+    my_qth: String,
+    his_call: String,
+    input: String,
+    output: String,
+    tx_level: f32,
+    afc: bool,
+    floor_db: f32,
+    ceil_db: f32,
+    macros: Vec<(String, String)>,
+    #[serde(default)]
+    rig: RigCfg,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Psk31,
+            freq: 1000.0,
+            my_call: String::new(),
+            my_name: String::new(),
+            my_qth: String::new(),
+            his_call: String::new(),
+            input: String::new(),
+            output: String::new(),
+            tx_level: 0.3,
+            rig: RigCfg::default(),
+            afc: true,
+            floor_db: -95.0,
+            ceil_db: -35.0,
+            macros: vec![
+                ("CQ".into(), "CQ CQ CQ de {MYCALL} {MYCALL} {MYCALL} pse k\n".into()),
+                ("Answer".into(), "{CALL} de {MYCALL} {MYCALL} k\n".into()),
+                (
+                    "Exchange".into(),
+                    "{CALL} de {MYCALL} - tnx for the call. ur RST 599 599. name is {MYNAME}, QTH {MYQTH}. btu {CALL} de {MYCALL} k\n".into(),
+                ),
+                ("BTU".into(), "{CALL} de {MYCALL} k\n".into()),
+                ("73".into(), "{CALL} de {MYCALL} - tnx for the QSO, 73 and all the best. sk\n".into()),
+            ],
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Kind {
+    Rx,
+    Tx,
+}
+
+pub struct App {
+    s: Settings,
+    audio: Audio,
+    in_devs: Vec<String>,
+    out_devs: Vec<String>,
+    wf: Waterfall,
+    tex: Option<TextureHandle>,
+    psk: psk31::Demodulator,
+    rtty: rtty::Demodulator,
+    log: Vec<(Kind, String)>,
+    tx_text: String,
+    transmitting: bool,
+    level: f32,
+    rig: Option<Rig>,
+    rig_ports: Vec<String>,
+    found: Arc<Mutex<Option<Result<Vec<Found>, String>>>>,
+    scanning: bool,
+    ptt_on: bool,
+    test_ptt: bool,
+    notice: Option<String>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+        let s: Settings = cc.storage.and_then(|st| eframe::get_value(st, "settings")).unwrap_or_default();
+        let mut audio = Audio::new();
+        audio.open_input(&s.input);
+        audio.open_output(&s.output);
+        let mut psk = psk31::Demodulator::new(s.freq);
+        psk.set_afc(s.afc);
+        let rig = (s.rig.ready() && s.rig.auto_connect).then(|| {
+            let net = s.rig.method == Method::Flex && s.rig.net_audio;
+            audio.set_net(net, &s.input, &s.output);
+            Rig::start(s.rig.clone(), net.then(|| audio.io()))
+        });
+        Self {
+            rig,
+            found: Arc::new(Mutex::new(None)),
+            scanning: false,
+            rig_ports: rig::list_ports(),
+            ptt_on: false,
+            test_ptt: false,
+            notice: None,
+            rtty: rtty::Demodulator::new(s.freq),
+            psk,
+            audio,
+            in_devs: audio::input_devices(),
+            out_devs: audio::output_devices(),
+            wf: Waterfall::new(),
+            tex: None,
+            log: Vec::new(),
+            tx_text: String::new(),
+            transmitting: false,
+            level: 0.0,
+            s,
+        }
+    }
+
+    fn set_freq(&mut self, f: f32) {
+        self.s.freq = f.clamp(200.0, MAX_HZ - 200.0).round();
+        self.psk.set_freq(self.s.freq);
+        self.rtty.set_freq(self.s.freq);
+    }
+
+    fn append(&mut self, kind: Kind, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.log.last_mut() {
+            Some((k, t)) if *k == kind => t.push_str(text),
+            _ => self.log.push((kind, text.to_string())),
+        }
+        let total: usize = self.log.iter().map(|(_, t)| t.len()).sum();
+        if total > 40_000 {
+            self.log.remove(0);
+        }
+    }
+
+    fn expand(&self, t: &str) -> String {
+        t.replace("{MYCALL}", &self.s.my_call.to_uppercase())
+            .replace("{CALL}", &self.s.his_call.to_uppercase())
+            .replace("{MYNAME}", &self.s.my_name)
+            .replace("{MYQTH}", &self.s.my_qth)
+    }
+
+    fn start_rig(&mut self) {
+        let net = self.s.rig.method == Method::Flex && self.s.rig.net_audio;
+        self.audio.set_net(net, &self.s.input, &self.s.output);
+        self.rig = Some(Rig::start(self.s.rig.clone(), net.then(|| self.audio.io())));
+    }
+
+    /// Drop the rig first (that un-keys the radio and stops network audio), then bring the sound card back.
+    fn stop_rig(&mut self) {
+        self.rig = None;
+        self.ptt_on = false;
+        self.audio.set_net(false, &self.s.input, &self.s.output);
+    }
+
+    fn start_tx(&mut self, text: &str) {
+        let text = self.expand(text);
+        if text.trim().is_empty() || !self.audio.output_ok() {
+            return;
+        }
+        if self.test_ptt {
+            return;
+        }
+        let mut audio = match self.s.mode {
+            Mode::Psk31 => psk31::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Rtty => rtty::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
+        };
+        if self.s.rig.method != Method::None {
+            let st = self.rig.as_ref().map(|r| r.status());
+            if !st.as_ref().map(|s| s.connected).unwrap_or(false) {
+                self.notice = Some("Radio is not connected: connect it in the Radio card, or set PTT to None (VOX).".into());
+                return;
+            }
+            if self.audio.net && !st.and_then(|s| s.net).map(|n| n.ready).unwrap_or(false) {
+                self.notice = Some("Network audio is not ready yet (DAX streams are still being created). Open a slice and wait a moment.".into());
+                return;
+            }
+            // key the radio first; silence before and after keeps audio inside the keyed window
+            self.rig.as_ref().unwrap().ptt(true);
+            self.ptt_on = true;
+            let lead = (self.s.rig.lead_ms as usize) * 8;
+            let tail = (self.s.rig.tail_ms as usize) * 8;
+            audio.splice(0..0, std::iter::repeat(0.0).take(lead));
+            audio.extend(std::iter::repeat(0.0).take(tail));
+        }
+        self.notice = None;
+        self.audio.tx.lock().unwrap().extend(audio);
+        self.append(Kind::Tx, &text);
+        self.transmitting = true;
+    }
+
+    fn process_audio(&mut self) {
+        let samples: Vec<f32> = std::mem::take(&mut *self.audio.rx.lock().unwrap());
+        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        self.level = (self.level * 0.9).max(peak);
+        let (floor, ceil) = (self.s.floor_db, self.s.ceil_db);
+        self.wf.feed(&samples, floor, ceil);
+
+        let tx_busy = !self.audio.tx.lock().unwrap().is_empty();
+        if self.transmitting && !tx_busy {
+            self.transmitting = false;
+        }
+        if self.ptt_on && !tx_busy {
+            if let Some(r) = &self.rig {
+                r.ptt(false);
+            }
+            self.ptt_on = false;
+        }
+        if !self.transmitting {
+            let mut out = String::new();
+            match self.s.mode {
+                Mode::Psk31 => self.psk.process(&samples, &mut out),
+                Mode::Rtty => self.rtty.process(&samples, &mut out),
+            }
+            self.append(Kind::Rx, &out);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "settings", &self.s);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.audio.tx.lock().unwrap().clear();
+        self.rig = None; // Drop un-keys the radio and removes the DAX streams
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_audio();
+        ctx.request_repaint_after(Duration::from_millis(30));
+
+        // ---------------------------------------------------------- top bar
+        egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(PANEL).inner_margin(10.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("DIGI").strong().size(20.0).color(ACCENT));
+                ui.label(RichText::new("RS").size(20.0).color(Color32::GRAY));
+                ui.add_space(18.0);
+                for m in [Mode::Psk31, Mode::Rtty] {
+                    if ui.selectable_label(self.s.mode == m, RichText::new(m.label()).size(14.0)).clicked() {
+                        self.s.mode = m;
+                    }
+                }
+                ui.add_space(18.0);
+                let afc = if self.s.mode == Mode::Psk31 && self.s.afc {
+                    format!("  ({:+.1} Hz AFC)", self.psk.afc_offset())
+                } else {
+                    String::new()
+                };
+                ui.label(RichText::new(format!("{:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                if let Some(f) = self.rig.as_ref().and_then(|r| r.status().freq_hz) {
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new(format!("{}.{:03}.{:03} MHz", f / 1_000_000, (f / 1000) % 1000, f % 1000))
+                            .monospace()
+                            .size(18.0)
+                            .color(ACCENT),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (txt, col) = if self.transmitting { ("  TX  ", TX_RED) } else { ("  RX  ", Color32::from_rgb(70, 200, 120)) };
+                    ui.label(RichText::new(txt).strong().size(16.0).color(Color32::BLACK).background_color(col));
+                    ui.add_space(12.0);
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(110.0, 10.0), Sense::hover());
+                    ui.painter().rect_filled(r, 5.0, CARD);
+                    let w = (self.level.min(1.0).sqrt()) * r.width();
+                    let col = if self.level > 0.9 { TX_RED } else { ACCENT };
+                    ui.painter().rect_filled(Rect::from_min_size(r.min, egui::vec2(w, r.height())), 5.0, col);
+                    ui.label(RichText::new("IN").small().color(Color32::GRAY));
+                });
+            });
+        });
+
+        // --------------------------------------------------------- settings
+        egui::SidePanel::right("side")
+            .exact_width(270.0)
+            .frame(egui::Frame::none().fill(PANEL).inner_margin(12.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let rig_status = self.rig.as_ref().map(|r| r.status());
+                    let (mut connect, mut disconnect, mut scan) = (false, false, false);
+                    let mut find_clicked = false;
+                    let mut pick_addr: Option<String> = None;
+                    let mut test_toggled = false;
+                    card(ui, "Radio (CAT / PTT)", |ui| {
+                        egui::ComboBox::from_id_source("ptt_method")
+                            .width(ui.available_width() - 8.0)
+                            .selected_text(self.s.rig.method.label())
+                            .show_ui(ui, |ui| {
+                                for m in Method::ALL {
+                                    ui.selectable_value(&mut self.s.rig.method, m, m.label());
+                                }
+                            });
+                        let m = self.s.rig.method;
+                        if m.needs_port() {
+                            ui.label("Serial port");
+                            let shown = if self.s.rig.port.is_empty() { "Select port…".to_string() } else { self.s.rig.port.clone() };
+                            egui::ComboBox::from_id_source("rig_port")
+                                .width(ui.available_width() - 8.0)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    for p in &self.rig_ports {
+                                        ui.selectable_value(&mut self.s.rig.port, p.clone(), p);
+                                    }
+                                });
+                            if ui.small_button("Rescan ports").clicked() {
+                                scan = true;
+                            }
+                        }
+                        if m.is_cat() {
+                            egui::ComboBox::from_id_source("rig_baud")
+                                .selected_text(format!("{} baud", self.s.rig.baud))
+                                .show_ui(ui, |ui| {
+                                    for b in [4800u32, 9600, 19200, 38400, 57600, 115200] {
+                                        ui.selectable_value(&mut self.s.rig.baud, b, b.to_string());
+                                    }
+                                });
+                        }
+                        if m == Method::Rigctld {
+                            ui.label("rigctld address");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.s.rig.addr)
+                                    .hint_text("127.0.0.1:4532")
+                                    .desired_width(ui.available_width() - 8.0),
+                            );
+                            ui.label(RichText::new("Start e.g.: rigctld -m <model> -r <port>").small().weak());
+                        }
+                        if m == Method::Flex {
+                            ui.label("Radio IP address");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.s.rig.addr)
+                                    .hint_text("192.168.1.50  (or Find radios)")
+                                    .desired_width(ui.available_width() - 8.0),
+                            );
+                            if ui.add_enabled(!self.scanning, egui::Button::new(if self.scanning { "Searching…" } else { "Find radios on LAN" })).clicked() {
+                                find_clicked = true;
+                            }
+                            ui.checkbox(&mut self.s.rig.net_audio, "Carry audio over the network (no DAX driver)");
+                            ui.label(RichText::new("Takes effect on the next Connect.").small().weak());
+                            match &*self.found.lock().unwrap() {
+                                Some(Ok(list)) if list.is_empty() => {
+                                    ui.label(RichText::new("No radios heard. Type the IP shown in SmartSDR.").small().weak());
+                                }
+                                Some(Ok(list)) => {
+                                    for f in list {
+                                        if ui.button(format!("{} {}  {}", f.model, f.nickname, f.ip)).clicked() {
+                                            pick_addr = Some(format!("{}:{}", f.ip, f.port));
+                                        }
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    ui.colored_label(TX_RED, e);
+                                }
+                                None => {}
+                            }
+                        }
+                        if m != Method::None {
+                            ui.add(egui::Slider::new(&mut self.s.rig.lead_ms, 0..=800).text("PTT lead ms"));
+                            ui.add(egui::Slider::new(&mut self.s.rig.tail_ms, 0..=800).text("PTT tail ms"));
+                            ui.checkbox(&mut self.s.rig.auto_connect, "Connect on startup");
+                            ui.horizontal(|ui| {
+                                let connected = rig_status.as_ref().map(|s| s.connected).unwrap_or(false);
+                                if connected || self.rig.is_some() {
+                                    if ui.button("Disconnect").clicked() {
+                                        disconnect = true;
+                                    }
+                                } else if ui.button("Connect").clicked() {
+                                    connect = true;
+                                }
+                                if connected {
+                                    ui.colored_label(Color32::from_rgb(70, 200, 120), "● connected");
+                                } else if self.rig.is_some() {
+                                    ui.colored_label(Color32::YELLOW, "● connecting…");
+                                }
+                            });
+                            if let Some(e) = rig_status.as_ref().and_then(|s| s.error.as_ref()) {
+                                ui.colored_label(TX_RED, e);
+                            }
+                            let connected = rig_status.as_ref().map(|s| s.connected).unwrap_or(false);
+                            let label = if self.test_ptt { "Release PTT (test)" } else { "Test PTT (keys the radio!)" };
+                            if ui.add_enabled(connected && !self.transmitting, egui::Button::new(label)).clicked() {
+                                test_toggled = true;
+                            }
+                        }
+                    });
+                    if scan {
+                        self.rig_ports = rig::list_ports();
+                    }
+                    if let Some(a) = pick_addr {
+                        self.s.rig.addr = a;
+                    }
+                    if find_clicked {
+                        self.scanning = true;
+                        *self.found.lock().unwrap() = None;
+                        let slot = self.found.clone();
+                        std::thread::spawn(move || {
+                            *slot.lock().unwrap() = Some(flex::discover(4));
+                        });
+                    }
+                    if self.scanning && self.found.lock().unwrap().is_some() {
+                        self.scanning = false;
+                    }
+
+                    // ---- FlexRadio controls
+                    let mut cmds: Vec<String> = Vec::new();
+                    let mut use_dax = false;
+                    if self.s.rig.method == Method::Flex {
+                        if let Some(fx) = rig_status.as_ref().and_then(|s| s.flex.clone()) {
+                            let title = if fx.nickname.is_empty() { "FlexRadio".to_string() } else { format!("FlexRadio · {}", fx.nickname) };
+                            card(ui, &title, |ui| {
+                                let busy = fx.interlock == "TRANSMITTING";
+                                if !fx.interlock.is_empty() {
+                                    let col = if busy { TX_RED } else { Color32::GRAY };
+                                    ui.label(RichText::new(format!("Interlock: {}", fx.interlock)).small().color(col));
+                                }
+                                if fx.slices.is_empty() {
+                                    ui.label("No slices open.");
+                                    if ui.button("Create slice (14.070 DIGU)").clicked() {
+                                        cmds.push("slice create freq=14.070000 mode=digu".into());
+                                    }
+                                }
+                                for sl in fx.slices.values() {
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("Slice {}", flex::slice_letter(sl.index))).strong());
+                                        if sl.tx {
+                                            ui.label(RichText::new(" TX ").small().color(Color32::BLACK).background_color(TX_RED));
+                                        } else if ui.small_button("Make TX").clicked() {
+                                            cmds.push(format!("slice set {} tx=1", sl.index));
+                                        }
+                                    });
+                                    let mut khz = sl.freq_mhz * 1000.0;
+                                    let r = ui.add(egui::DragValue::new(&mut khz).speed(0.1).fixed_decimals(3).suffix(" kHz"));
+                                    if (r.lost_focus() || r.drag_stopped()) && (khz - sl.freq_mhz * 1000.0).abs() > 1e-6 {
+                                        cmds.push(format!("slice tune {} {:.6}", sl.index, khz / 1000.0));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        for (label, d) in [("−1k", -1.0), ("−100", -0.1), ("+100", 0.1), ("+1k", 1.0)] {
+                                            if ui.small_button(label).clicked() {
+                                                cmds.push(format!("slice tune {} {:.6}", sl.index, (sl.freq_mhz * 1000.0 + d) / 1000.0));
+                                            }
+                                        }
+                                    });
+                                    egui::ComboBox::from_id_source(("flex_mode", sl.index)).selected_text(&sl.mode).show_ui(ui, |ui| {
+                                        for m in flex::MODES {
+                                            if ui.selectable_label(sl.mode.eq_ignore_ascii_case(m), m).clicked() {
+                                                cmds.push(format!("slice set {} mode={}", sl.index, m.to_lowercase()));
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.separator();
+                                let mut p = fx.rfpower.unwrap_or(0) as f32;
+                                let r = ui.add(egui::Slider::new(&mut p, 0.0..=100.0).integer().text("RF power %"));
+                                if r.drag_stopped() || r.lost_focus() {
+                                    cmds.push(format!("transmit set rfpower={}", p as u32));
+                                }
+                                let mut tp = fx.tunepower.unwrap_or(0) as f32;
+                                let r = ui.add(egui::Slider::new(&mut tp, 0.0..=100.0).integer().text("Tune power %"));
+                                if r.drag_stopped() || r.lost_focus() {
+                                    cmds.push(format!("transmit set tunepower={}", tp as u32));
+                                }
+                                let tune_label = if fx.tuning { "Stop TUNE" } else { "TUNE (keys the radio)" };
+                                if ui.add_enabled(!self.transmitting, egui::Button::new(tune_label)).clicked() {
+                                    cmds.push(format!("transmit tune {}", if fx.tuning { "off" } else { "on" }));
+                                }
+                                let mut dax = fx.dax_tx.unwrap_or(false);
+                                if ui.checkbox(&mut dax, "Use DAX as TX audio source").changed() {
+                                    cmds.push(format!("transmit set dax={}", dax as u8));
+                                }
+                                match rig_status.as_ref().and_then(|s| s.net.as_ref()) {
+                                    Some(n) if n.ready => {
+                                        ui.colored_label(
+                                            Color32::from_rgb(70, 200, 120),
+                                            format!("● network audio  RX {} pkts · TX {} pkts", n.rx_packets, n.tx_packets),
+                                        );
+                                        if n.rx_packets == 0 {
+                                            ui.label(
+                                                RichText::new("No audio received yet: allow DigiRS through the firewall (UDP).").small().color(Color32::YELLOW),
+                                            );
+                                        }
+                                    }
+                                    Some(_) => {
+                                        ui.colored_label(Color32::YELLOW, "● network audio: setting up DAX streams…");
+                                    }
+                                    None => {
+                                        if ui.small_button("Select DAX audio devices").clicked() {
+                                            use_dax = true;
+                                        }
+                                    }
+                                }
+                            });
+                        } else if self.rig.is_some() {
+                            ui.label(RichText::new("Waiting for radio…").weak());
+                        }
+                    }
+                    if let Some(r) = &self.rig {
+                        for c in cmds {
+                            r.flex(c);
+                        }
+                    }
+                    if use_dax {
+                        let pick = |devs: &[String], want: &str| {
+                            devs.iter().find(|d| d.to_lowercase().contains("dax") && d.to_lowercase().contains(want)).cloned()
+                        };
+                        if let Some(d) = pick(&self.in_devs, "rx") {
+                            self.s.input = d;
+                            self.audio.open_input(&self.s.input);
+                        }
+                        if let Some(d) = pick(&self.out_devs, "tx") {
+                            self.s.output = d;
+                            self.audio.open_output(&self.s.output);
+                        }
+                    }
+                    if disconnect || (connect && self.rig.is_some()) {
+                        self.stop_rig(); // Drop un-keys
+                        self.test_ptt = false;
+                    }
+                    if connect {
+                        self.start_rig();
+                    }
+                    if test_toggled {
+                        self.test_ptt = !self.test_ptt;
+                        if let Some(r) = &self.rig {
+                            r.ptt(self.test_ptt);
+                        }
+                    }
+
+                    card(ui, "Station", |ui| {
+                        egui::Grid::new("station").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                            for (label, val) in [
+                                ("My call", &mut self.s.my_call),
+                                ("Name", &mut self.s.my_name),
+                                ("QTH", &mut self.s.my_qth),
+                                ("Their call", &mut self.s.his_call),
+                            ] {
+                                ui.label(label);
+                                ui.add(egui::TextEdit::singleline(val).desired_width(140.0));
+                                ui.end_row();
+                            }
+                        });
+                    });
+
+                    card(ui, "Audio", |ui| {
+                        let mut changed_in = false;
+                        let mut changed_out = false;
+                        if self.audio.net {
+                            ui.colored_label(
+                                Color32::from_rgb(70, 200, 120),
+                                "Audio is carried over the network by the Flex connection. No sound card or DAX driver is used.",
+                            );
+                        } else {
+                            ui.label("Input (receiver audio)");
+                            device_combo(ui, "in", &self.in_devs, &mut self.s.input, &mut changed_in);
+                            ui.label("Output (to transmitter)");
+                            device_combo(ui, "out", &self.out_devs, &mut self.s.output, &mut changed_out);
+                        }
+                        if changed_in {
+                            self.audio.open_input(&self.s.input);
+                        }
+                        if changed_out {
+                            self.audio.open_output(&self.s.output);
+                        }
+                        if let Some(e) = &self.audio.in_error {
+                            ui.colored_label(TX_RED, format!("Input: {e}"));
+                        }
+                        if let Some(e) = &self.audio.out_error {
+                            ui.colored_label(TX_RED, format!("Output: {e}"));
+                        }
+                        if !self.audio.net && ui.small_button("Rescan devices").clicked() {
+                            self.in_devs = audio::input_devices();
+                            self.out_devs = audio::output_devices();
+                        }
+                        ui.add(egui::Slider::new(&mut self.s.tx_level, 0.02..=1.0).text("TX level"));
+                        ui.label(RichText::new("Keep TX level low: ALC should barely move.").small().weak());
+                    });
+
+                    card(ui, "Receive", |ui| {
+                        let mut f = self.s.freq;
+                        if ui.add(egui::Slider::new(&mut f, 200.0..=2800.0).text("Hz")).changed() {
+                            self.set_freq(f);
+                        }
+                        if ui.checkbox(&mut self.s.afc, "AFC (PSK31)").changed() {
+                            self.psk.set_afc(self.s.afc);
+                        }
+                        ui.add(egui::Slider::new(&mut self.s.floor_db, -130.0..=-40.0).text("Floor dB"));
+                        ui.add(egui::Slider::new(&mut self.s.ceil_db, -80.0..=0.0).text("Ceiling dB"));
+                        if ui.button("Auto-range waterfall").clicked() {
+                            let (f, c) = self.wf.auto_range();
+                            self.s.floor_db = f;
+                            self.s.ceil_db = c;
+                        }
+                    });
+
+                    egui::CollapsingHeader::new("Macros").show(ui, |ui| {
+                        ui.label(RichText::new("{MYCALL} {CALL} {MYNAME} {MYQTH}").small().weak());
+                        for (label, text) in self.s.macros.iter_mut() {
+                            ui.add(egui::TextEdit::singleline(label).desired_width(80.0));
+                            ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(f32::INFINITY));
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            });
+
+        // ------------------------------------------------------------- TX
+        egui::TopBottomPanel::bottom("tx").frame(egui::Frame::none().fill(PANEL).inner_margin(12.0)).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let macros = self.s.macros.clone();
+                for (label, text) in macros {
+                    if ui.add(egui::Button::new(RichText::new(&label).size(14.0)).min_size(egui::vec2(64.0, 28.0))).clicked() {
+                        self.start_tx(&text);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let mut send = false;
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut self.tx_text)
+                    .font(FontId::monospace(15.0))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Type here, then Send (Ctrl+Enter)"),
+            );
+            if resp.has_focus() && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+                send = true;
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.transmitting, egui::Button::new(RichText::new("Send").strong()).fill(ACCENT.gamma_multiply(0.5)))
+                    .clicked()
+                {
+                    send = true;
+                }
+                if ui.add_enabled(self.transmitting, egui::Button::new("Abort").fill(TX_RED.gamma_multiply(0.5))).clicked() {
+                    self.audio.tx.lock().unwrap().clear();
+                }
+                if ui.button("Clear RX").clicked() {
+                    self.log.clear();
+                }
+                if let Some(n) = &self.notice {
+                    ui.colored_label(TX_RED, n);
+                }
+            });
+            if send {
+                let t = std::mem::take(&mut self.tx_text);
+                self.start_tx(&t);
+            }
+        });
+
+        // ---------------------------------------------------- RX + waterfall
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::from_rgb(10, 12, 18)).inner_margin(12.0)).show(ctx, |ui| {
+            let avail = ui.available_height();
+            egui::Frame::none().fill(CARD).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_height((avail * 0.42).max(120.0));
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = ui.available_width();
+                    for (kind, text) in &self.log {
+                        let color = if *kind == Kind::Rx { RX_TEXT } else { TX_TEXT };
+                        job.append(
+                            text,
+                            0.0,
+                            egui::TextFormat { font_id: FontId::monospace(15.0), color, ..Default::default() },
+                        );
+                    }
+                    ui.label(job);
+                });
+            });
+            ui.add_space(10.0);
+            self.waterfall_widget(ui);
+        });
+    }
+}
+
+impl App {
+    fn waterfall_widget(&mut self, ui: &mut egui::Ui) {
+        if self.tex.is_none() || self.wf.dirty {
+            let img = self.wf.image();
+            match &mut self.tex {
+                Some(t) => t.set(img, TextureOptions::LINEAR),
+                None => self.tex = Some(ui.ctx().load_texture("waterfall", img, TextureOptions::LINEAR)),
+            }
+            self.wf.dirty = false;
+        }
+        let size = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let axis_h = 20.0;
+        let img_rect = Rect::from_min_max(rect.min + egui::vec2(0.0, axis_h), rect.max);
+        painter.rect_filled(rect, 8.0, Color32::from_rgb(5, 7, 18));
+        if let Some(t) = &self.tex {
+            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(t.id(), img_rect, uv, Color32::WHITE);
+        }
+        let hz_to_x = |hz: f32| img_rect.min.x + hz / MAX_HZ * img_rect.width();
+        let _ = BINS;
+
+        // frequency axis
+        for hz in (0..=(MAX_HZ as i32)).step_by(250) {
+            let x = hz_to_x(hz as f32);
+            let major = hz % 500 == 0;
+            painter.line_segment(
+                [egui::pos2(x, rect.min.y + if major { 10.0 } else { 15.0 }), egui::pos2(x, rect.min.y + axis_h)],
+                Stroke::new(1.0_f32, Color32::from_gray(90)),
+            );
+            if major && hz > 0 && hz < MAX_HZ as i32 {
+                painter.text(
+                    egui::pos2(x + 3.0, rect.min.y + 1.0),
+                    Align2::LEFT_TOP,
+                    format!("{hz}"),
+                    FontId::proportional(10.0),
+                    Color32::from_gray(150),
+                );
+            }
+        }
+
+        // carrier marker
+        let f = self.s.freq;
+        let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
+        match self.s.mode {
+            Mode::Psk31 => {
+                let (a, b) = (hz_to_x(f - psk31::BAUD / 2.0), hz_to_x(f + psk31::BAUD / 2.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Rtty => {
+                for off in [-rtty::SHIFT / 2.0, rtty::SHIFT / 2.0] {
+                    let x = hz_to_x(f + off);
+                    painter.line_segment([egui::pos2(x, img_rect.min.y), egui::pos2(x, img_rect.max.y)], Stroke::new(1.0_f32, col));
+                }
+            }
+        }
+
+        if resp.clicked() || resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let hz = (p.x - img_rect.min.x) / img_rect.width() * MAX_HZ;
+                self.set_freq(hz);
+            }
+        }
+        if resp.hovered() {
+            if let Some(p) = resp.hover_pos() {
+                let hz = (p.x - img_rect.min.x) / img_rect.width() * MAX_HZ;
+                painter.text(
+                    egui::pos2(rect.max.x - 8.0, rect.min.y + 4.0),
+                    Align2::RIGHT_TOP,
+                    format!("{hz:.0} Hz"),
+                    FontId::monospace(12.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+        let _ = waterfall::ROWS;
+    }
+}
+
+fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::none().fill(CARD).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).strong().color(ACCENT));
+        ui.add_space(4.0);
+        body(ui);
+    });
+    ui.add_space(10.0);
+}
+
+fn device_combo(ui: &mut egui::Ui, id: &str, devs: &[String], current: &mut String, changed: &mut bool) {
+    let shown = if current.is_empty() { "System default".to_string() } else { current.clone() };
+    egui::ComboBox::from_id_source(id).width(ui.available_width() - 8.0).selected_text(shown).show_ui(ui, |ui| {
+        if ui.selectable_label(current.is_empty(), "System default").clicked() {
+            current.clear();
+            *changed = true;
+        }
+        for d in devs {
+            if ui.selectable_label(current == d, d).clicked() {
+                *current = d.clone();
+                *changed = true;
+            }
+        }
+    });
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_rgb(10, 12, 18);
+    v.selection.bg_fill = ACCENT.gamma_multiply(0.6);
+    v.hyperlink_color = ACCENT;
+    let r = egui::Rounding::same(6.0);
+    v.widgets.noninteractive.rounding = r;
+    v.widgets.inactive.rounding = r;
+    v.widgets.hovered.rounding = r;
+    v.widgets.active.rounding = r;
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(36, 42, 58);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 58, 82);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(34, 40, 54));
+    ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        for (_, f) in s.text_styles.iter_mut() {
+            f.size *= 1.08;
+        }
+    });
+}

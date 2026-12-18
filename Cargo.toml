@@ -1,0 +1,18 @@
+[package]
+name = "digirs"
+version = "0.1.0"
+edition = "2021"
+description = "Modern cross-platform digital-mode ham radio terminal (PSK31, RTTY) in Rust"
+
+[dependencies]
+eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "persistence", "x11", "wayland"] }
+cpal = "0.15"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+# default-features = false avoids the libudev system dependency on Linux
+socket2 = "0.5"
+serialport ={ version = "4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

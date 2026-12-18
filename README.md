@@ -1,0 +1,30 @@
+# DigiRS
+
+A modern, cross-platform (Windows + Linux) digital-mode terminal for ham radio, written in Rust.
+A from-scratch replacement for Fldigi's core workflow, with first-class FlexRadio support.
+
+## Features
+- **Modes:** BPSK31 and RTTY (45.45 baud / 170 Hz), receive and transmit
+- **Waterfall:** live, click/drag to tune, PSK31 AFC
+- **FlexRadio (SmartSDR API):** LAN discovery, slice frequency/mode/TX-slice control, RF and tune power,
+  TUNE, PTT, and audio carried over the network (VITA-49 DAX streams), so no DAX driver or sound card is needed
+- **Other rigs:** PTT via serial RTS/DTR, Kenwood/Elecraft or Yaesu CAT, or Hamlib `rigctld`
+- **Sound card I/O** via `cpal` (WASAPI / ALSA / PipeWire / Pulse) for non-Flex setups
+- Macros with `{MYCALL} {CALL} {MYNAME} {MYQTH}`, persisted settings
+
+## Status
+Early. The modems are covered by loopback tests (including noise and frequency offset) and the Flex
+protocol by tests against a fake radio. **The Flex path has not yet been verified against real hardware**;
+test with a dummy load at low power first.
+
+## Not yet
+Logging/ADIF, QPSK/PSK63+, Olivia/MFSK, type-ahead TX, Icom CI-V.
+
+## Build
+    cargo run --release
+
+Linux needs: `libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev` (Debian/Ubuntu names).
+Windows: allow DigiRS through the firewall (UDP) so Flex network audio can reach it.
+
+## Tests
+    cargo test
