@@ -3,6 +3,8 @@
 mod app;
 mod audio;
 mod cw;
+mod domino_varicode;
+mod dominoex;
 mod dsp;
 mod mfsk;
 mod mfsk_varicode;
