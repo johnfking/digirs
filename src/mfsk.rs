@@ -555,3 +555,33 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wavcheck {
+    use super::*;
+
+    /// `DIGIRS_WAV=path DIGIRS_CENTER=1156 cargo test mfsk::wavcheck -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wav_file() {
+        let Ok(path) = std::env::var("DIGIRS_WAV") else { return };
+        let b = std::fs::read(path).unwrap();
+        let x: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        let c0: f32 = std::env::var("DIGIRS_CENTER").ok().and_then(|v| v.parse().ok()).unwrap_or(1500.0);
+        let only: Option<usize> = std::env::var("DIGIRS_INDEX").ok().and_then(|v| v.parse().ok());
+        for index in 0..SPECS.len() {
+            if only.is_some() && only != Some(index) {
+                continue;
+            }
+            let steps: Vec<f32> = if only.is_some() { (-12..=12).map(|i| i as f32 * 2.0).collect() } else { vec![-20.0, -10.0, 0.0, 10.0, 20.0] };
+            for dc in steps {
+                let mut d = Demodulator::new(Config { index, ..Config::default() }, c0 + dc);
+                let mut out = String::new();
+                d.process(&x, &mut out);
+                if out.len() > 8 {
+                    eprintln!("{} @{}: {}", SPECS[index].name, c0 + dc, out.replace('\n', "|"));
+                }
+            }
+        }
+    }
+}

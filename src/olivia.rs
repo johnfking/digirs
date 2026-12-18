@@ -1002,3 +1002,29 @@ mod tests {
         assert!(out.contains(msg), "got {out:?}");
     }
 }
+
+#[cfg(test)]
+mod wavcheck {
+    use super::*;
+
+    /// `DIGIRS_WAV=path DIGIRS_CENTER=1156 cargo test olivia::wavcheck -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wav_file() {
+        let Ok(path) = std::env::var("DIGIRS_WAV") else { return };
+        let b = std::fs::read(path).unwrap();
+        let x: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        let c0: f32 = std::env::var("DIGIRS_CENTER").ok().and_then(|v| v.parse().ok()).unwrap_or(1500.0);
+        for contestia in [false, true] {
+            for (tones, bandwidth) in [(16, 250), (8, 250), (32, 250), (8, 125), (16, 500), (32, 500), (4, 125), (8, 500), (32, 1000)] {
+                let cfg = Config { tones, bandwidth, contestia };
+                let mut d = Demodulator::new(cfg, c0);
+                let mut out = String::new();
+                d.process(&x, &mut out);
+                d.flush(&mut out);
+                let shown: String = out.chars().map(|c| if c.is_control() { '.' } else { c }).collect();
+                eprintln!("{} {tones}/{bandwidth} snr {:.1} off {:.1}: {}", if contestia { "Contestia" } else { "Olivia" }, d.snr(), d.freq_offset_hz(), shown);
+            }
+        }
+    }
+}

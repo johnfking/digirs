@@ -405,3 +405,28 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod wavcheck {
+    use super::*;
+
+    /// `DIGIRS_WAV=path DIGIRS_CENTER=1150 cargo test wavcheck -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wav_file() {
+        let Ok(path) = std::env::var("DIGIRS_WAV") else { return };
+        let b = std::fs::read(path).unwrap();
+        let x: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        let c0: f32 = std::env::var("DIGIRS_CENTER").ok().and_then(|v| v.parse().ok()).unwrap_or(1500.0);
+        for index in 0..SPECS.len() {
+            for dc in (-10..=10).map(|i| i as f32 * 2.0) {
+                let mut d = Demodulator::new(Config { index }, c0 + dc);
+                let mut out = String::new();
+                d.process(&x, &mut out);
+                if out.chars().filter(|c| c.is_ascii_alphabetic() || *c == ' ').count() > 10 {
+                    eprintln!("{} @{}: {}", SPECS[index].name, c0 + dc, out.replace('\n', "|"));
+                }
+            }
+        }
+    }
+}
