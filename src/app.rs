@@ -175,6 +175,41 @@ fn one() -> u32 {
     1
 }
 
+/// Write 8 kHz mono audio as a 16-bit WAV file next to the settings; returns a message for the user.
+fn save_wav(data: &[f32]) -> String {
+    let dir = dirs_dir();
+    let name = format!("digirs-rx-{}.wav", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let path = dir.join(name);
+    let mut b: Vec<u8> = Vec::with_capacity(44 + data.len() * 2);
+    let len = (data.len() * 2) as u32;
+    b.extend(b"RIFF");
+    b.extend((36 + len).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(8000u32.to_le_bytes());
+    b.extend(16000u32.to_le_bytes());
+    b.extend(2u16.to_le_bytes());
+    b.extend(16u16.to_le_bytes());
+    b.extend(b"data");
+    b.extend(len.to_le_bytes());
+    for x in data {
+        b.extend(((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    match std::fs::write(&path, b) {
+        Ok(()) => format!("Saved {}", path.display()),
+        Err(e) => format!("Could not save: {e}"),
+    }
+}
+
+fn dirs_dir() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 fn yes() -> bool {
     true
 }
@@ -388,6 +423,9 @@ pub struct App {
     test_ptt: bool,
     notice: Option<String>,
     demo: Option<Demo>,
+    /// received audio being recorded to a WAV file (8 kHz), and where the last one went
+    recording: Option<Vec<f32>>,
+    rec_note: String,
 }
 
 impl App {
@@ -440,6 +478,8 @@ impl App {
         });
         Self {
             demo: demo.then(Demo::new),
+            recording: None,
+            rec_note: String::new(),
             rig,
             found: Arc::new(Mutex::new(None)),
             scanning: false,
@@ -899,6 +939,11 @@ impl App {
         let mut samples: Vec<f32> = std::mem::take(&mut *self.audio.rx.lock().unwrap());
         if let Some(d) = &mut self.demo {
             samples = d.pull();
+        }
+        if let Some(r) = &mut self.recording {
+            if r.len() < 8000 * 600 {
+                r.extend_from_slice(&samples);
+            }
         }
         if !self.transmitting {
             self.audio.monitor(&samples, self.s.monitor_vol * 4.0);
@@ -1477,6 +1522,23 @@ if self.s.sections.receive {
                             let (f, c) = self.wf.auto_range();
                             self.s.floor_db = f;
                             self.s.ceil_db = c;
+                        }
+                        ui.horizontal(|ui| {
+                            if self.recording.is_none() {
+                                if ui.button("Record received audio").clicked() {
+                                    self.recording = Some(Vec::new());
+                                    self.rec_note.clear();
+                                }
+                            } else if ui.button("Stop and save").clicked() {
+                                let data = self.recording.take().unwrap_or_default();
+                                self.rec_note = save_wav(&data);
+                            }
+                            if let Some(r) = &self.recording {
+                                ui.colored_label(TX_RED, format!("recording {:.0} s", r.len() as f32 / 8000.0));
+                            }
+                        });
+                        if !self.rec_note.is_empty() {
+                            ui.label(RichText::new(&self.rec_note).small().weak());
                         }
                     });
 
