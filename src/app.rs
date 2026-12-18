@@ -2,6 +2,7 @@ use crate::audio::{self, Audio};
 use crate::cw;
 use crate::dominoex;
 use crate::mfsk;
+use crate::navtex;
 use crate::olivia;
 use crate::packet;
 use crate::thor;
@@ -35,10 +36,11 @@ pub enum Mode {
     Thor,
     Packet,
     Throb,
+    Navtex,
 }
 
 impl Mode {
-    const ALL: [Mode; 10] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet, Mode::Throb];
+    const ALL: [Mode; 11] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet, Mode::Throb, Mode::Navtex];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -66,6 +68,7 @@ impl Mode {
             Mode::Thor => "THOR 16",
             Mode::Packet => "Packet 1200",
             Mode::Throb => "Throb 2",
+            Mode::Navtex => "NAVTEX / SITOR-B",
         }
     }
 }
@@ -131,6 +134,9 @@ impl Mode {
             Mode::Packet => [3.620, 7.103, 10.147, 14.103, 18.105, 21.103, 24.925, 28.103],
             // Throb activity frequencies (approximate: check the band plan)
             Mode::Throb => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
+            // NAVTEX is on 518 / 490 / 4209.5 kHz (4209.5 is the only one in the HF bands this list covers: none), so jump to
+            // the nearest ham-band SITOR-B activity instead
+            Mode::Navtex => [3.590, 7.043, 10.140, 14.075, 18.103, 21.075, 24.925, 28.075],
             // Olivia and Contestia share their activity frequencies
             Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
         }
@@ -330,6 +336,7 @@ pub struct App {
     thor: thor::Demodulator,
     packet: packet::Demodulator,
     throb: throb::Demodulator,
+    navtex: navtex::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -380,6 +387,7 @@ impl App {
                     "thor" => Mode::Thor,
                     "packet" => Mode::Packet,
                     "throb" => Mode::Throb,
+                    "navtex" | "sitor" => Mode::Navtex,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -415,6 +423,7 @@ impl App {
             thor: thor::Demodulator::new(s.thor, s.freq),
             packet: packet::Demodulator::new(s.packet, s.freq),
             throb: throb::Demodulator::new(s.throb, s.freq),
+            navtex: navtex::Demodulator::new(s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -444,6 +453,7 @@ impl App {
             Mode::Thor => self.s.thor.spec().name.to_string(),
             Mode::Packet => self.s.packet.name().to_string(),
             Mode::Throb => self.s.throb.spec().name.to_string(),
+            Mode::Navtex => "NAVTEX / SITOR-B".to_string(),
             _ => m.label().to_string(),
         }
     }
@@ -528,6 +538,13 @@ impl App {
                     self.s.cw_wpm = w;
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
+            }
+            Mode::Navtex => {
+                ui.label(
+                    RichText::new("100 baud, 170 Hz shift, CCIR-476 with every character sent twice (forward error correction). Marked tone is the upper one: use USB with the dial at the signal's lower tone minus the offset, or the center-frequency marker on the pair of tones.")
+                        .small()
+                        .weak(),
+                );
             }
             Mode::Throb => {
                 let cur = self.s.throb;
@@ -720,6 +737,7 @@ impl App {
         self.thor.set_freq(self.s.freq);
         self.packet.set_freq(self.s.freq);
         self.throb.set_freq(self.s.freq);
+        self.navtex.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -774,6 +792,7 @@ impl App {
             Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Domino => dominoex::Modulator::new(self.s.domino, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Thor => thor::Modulator::new(self.s.thor, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Navtex => navtex::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Throb => throb::Modulator::new(self.s.throb, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Packet => packet::Modulator::new(self.s.packet, self.s.freq, &self.s.my_call).transmit_text(&text, self.s.tx_level),
         };
@@ -834,6 +853,7 @@ impl App {
                 Mode::Thor => self.thor.process(&samples, &mut out),
                 Mode::Packet => self.packet.process(&samples, &mut out),
                 Mode::Throb => self.throb.process(&samples, &mut out),
+                Mode::Navtex => self.navtex.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -889,6 +909,10 @@ impl eframe::App for App {
                     } else {
                         ("• no signal".to_string(), Color32::GRAY)
                     };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
+                if self.s.mode == Mode::Navtex {
+                    let (txt, col) = if self.navtex.locked() { ("• in sync".to_string(), Color32::from_rgb(70, 200, 120)) } else { ("• no sync".to_string(), Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
                 }
                 if self.s.mode == Mode::Throb {
@@ -1540,6 +1564,12 @@ impl App {
                     Color32::from_rgba_unmultiplied(70, 160, 255, 40),
                 );
                 painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Navtex => {
+                for off in [-85.0, 85.0] {
+                    let x = hz_to_x(f + off);
+                    painter.line_segment([egui::pos2(x, img_rect.min.y), egui::pos2(x, img_rect.max.y)], Stroke::new(1.0_f32, col));
+                }
             }
             Mode::Throb => {
                 let half = self.s.throb.bandwidth() / 2.0;

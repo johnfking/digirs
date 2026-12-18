@@ -11,6 +11,7 @@ mod ifk;
 mod mfsk;
 mod mfsk_varicode;
 mod flex;
+mod navtex;
 mod netaudio;
 mod olivia;
 mod packet;
