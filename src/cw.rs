@@ -434,3 +434,40 @@ mod tests {
         assert!(out.trim().len() <= 2, "noise produced {out:?}");
     }
 }
+
+#[cfg(test)]
+mod wavcheck {
+    use super::*;
+
+    /// Decode a recording: `DIGIRS_WAV=path cargo test wav_file -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wav_file() {
+        let Ok(path) = std::env::var("DIGIRS_WAV") else { return };
+        let b = std::fs::read(path).unwrap();
+        let x: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        // strongest tone by 8 Hz-resolution scan
+        let mut best = (0.0f32, 0.0f32);
+        let mut f = 300.0f32;
+        while f < 1500.0 {
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for (i, s) in x.iter().enumerate() {
+                let a = TAU * f * i as f32 / RATE;
+                re += s * a.cos();
+                im += s * a.sin();
+            }
+            let m = re * re + im * im;
+            if m > best.0 {
+                best = (m, f);
+            }
+            f += 10.0;
+        }
+        eprintln!("samples {} peak freq {}", x.len(), best.1);
+        for fr in [best.1 - 10.0, best.1, best.1 + 10.0] {
+            let mut d = Demodulator::new(20, fr);
+            let mut out = String::new();
+            d.process(&x, &mut out);
+            eprintln!("--- freq {fr} wpm_est {:.1}\n{out}", d.wpm_est);
+        }
+    }
+}
