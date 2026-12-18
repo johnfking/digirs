@@ -3,6 +3,7 @@ use crate::cw;
 use crate::dominoex;
 use crate::mfsk;
 use crate::olivia;
+use crate::packet;
 use crate::thor;
 use crate::psk31;
 use crate::rig::{self, Method, Rig, RigCfg};
@@ -31,10 +32,11 @@ pub enum Mode {
     Mfsk,
     Domino,
     Thor,
+    Packet,
 }
 
 impl Mode {
-    const ALL: [Mode; 8] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor];
+    const ALL: [Mode; 9] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -45,6 +47,7 @@ impl Mode {
         match self {
             Mode::Psk31 => 1000.0,
             Mode::Cw => 700.0,
+            Mode::Packet => 1700.0,
             _ => 1500.0,
         }
     }
@@ -59,6 +62,7 @@ impl Mode {
             Mode::Mfsk => "MFSK16",
             Mode::Domino => "DominoEX 16",
             Mode::Thor => "THOR 16",
+            Mode::Packet => "Packet 1200",
         }
     }
 }
@@ -120,6 +124,8 @@ impl Mode {
             Mode::Domino => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
             // THOR activity frequencies (approximate: check the band plan)
             Mode::Thor => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
+            // Packet: 1200 baud on HF is rare; 300 baud HF packet lives around these (USB, check the band plan)
+            Mode::Packet => [3.620, 7.103, 10.147, 14.103, 18.105, 21.103, 24.925, 28.103],
             // Olivia and Contestia share their activity frequencies
             Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
         }
@@ -192,6 +198,8 @@ struct Settings {
     #[serde(default)]
     thor: thor::Config,
     #[serde(default)]
+    packet: packet::Config,
+    #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
     #[serde(default)]
@@ -235,6 +243,7 @@ impl Default for Settings {
             mfsk: mfsk::Config::default(),
             domino: dominoex::Config::default(),
             thor: thor::Config::default(),
+            packet: packet::Config::default(),
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -311,6 +320,7 @@ pub struct App {
     mfsk: mfsk::Demodulator,
     domino: dominoex::Demodulator,
     thor: thor::Demodulator,
+    packet: packet::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -359,6 +369,7 @@ impl App {
                     "mfsk" => Mode::Mfsk,
                     "domino" | "dominoex" => Mode::Domino,
                     "thor" => Mode::Thor,
+                    "packet" => Mode::Packet,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -392,6 +403,7 @@ impl App {
             mfsk: mfsk::Demodulator::new(s.mfsk, s.freq),
             domino: dominoex::Demodulator::new(s.domino, s.freq),
             thor: thor::Demodulator::new(s.thor, s.freq),
+            packet: packet::Demodulator::new(s.packet, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -419,6 +431,7 @@ impl App {
             Mode::Mfsk => self.s.mfsk.spec().name.to_string(),
             Mode::Domino => self.s.domino.spec().name.to_string(),
             Mode::Thor => self.s.thor.spec().name.to_string(),
+            Mode::Packet => self.s.packet.name().to_string(),
             _ => m.label().to_string(),
         }
     }
@@ -503,6 +516,26 @@ impl App {
                     self.s.cw_wpm = w;
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
+            }
+            Mode::Packet => {
+                let cur = self.s.packet;
+                let mut cfg = cur;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut cfg.vhf, true, "1200 baud");
+                    ui.selectable_value(&mut cfg.vhf, false, "300 baud");
+                });
+                if cfg != cur {
+                    self.s.packet = cfg;
+                    self.packet = packet::Demodulator::new(cfg, self.s.freq);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "AX.25 UI frames over AFSK, {:.0} Hz shift. Send as SOURCE>DEST,VIA:text (APRS style); without that header the frame goes from your callsign to CQ. Center the pair of tones on the waterfall marker.",
+                        self.s.packet.shift()
+                    ))
+                    .small()
+                    .weak(),
+                );
             }
             Mode::Thor => {
                 let cur = self.s.thor;
@@ -647,6 +680,7 @@ impl App {
         self.mfsk.set_freq(self.s.freq);
         self.domino.set_freq(self.s.freq);
         self.thor.set_freq(self.s.freq);
+        self.packet.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -701,6 +735,7 @@ impl App {
             Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Domino => dominoex::Modulator::new(self.s.domino, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Thor => thor::Modulator::new(self.s.thor, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Packet => packet::Modulator::new(self.s.packet, self.s.freq, &self.s.my_call).transmit_text(&text, self.s.tx_level),
         };
         if self.s.rig.method != Method::None {
             let st = self.rig.as_ref().map(|r| r.status());
@@ -757,6 +792,7 @@ impl App {
                 Mode::Mfsk => self.mfsk.process(&samples, &mut out),
                 Mode::Domino => self.domino.process(&samples, &mut out),
                 Mode::Thor => self.thor.process(&samples, &mut out),
+                Mode::Packet => self.packet.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -812,6 +848,10 @@ impl eframe::App for App {
                     } else {
                         ("• no signal".to_string(), Color32::GRAY)
                     };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
+                if self.s.mode == Mode::Packet {
+                    let (txt, col) = if self.packet.locked() { ("• receiving frame".to_string(), Color32::from_rgb(70, 200, 120)) } else { (format!("{} frames ok, {} bad", self.packet.frames_ok, self.packet.frames_bad), Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
                 }
                 if self.s.mode == Mode::Thor {
@@ -1455,6 +1495,13 @@ impl App {
                     Color32::from_rgba_unmultiplied(70, 160, 255, 40),
                 );
                 painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Packet => {
+                let half = self.s.packet.shift() / 2.0;
+                for off in [-half, half] {
+                    let x = hz_to_x(f + off);
+                    painter.line_segment([egui::pos2(x, img_rect.min.y), egui::pos2(x, img_rect.max.y)], Stroke::new(1.0_f32, col));
+                }
             }
             Mode::Thor => {
                 let half = self.s.thor.bandwidth() / 2.0;

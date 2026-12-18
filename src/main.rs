@@ -13,6 +13,7 @@ mod mfsk_varicode;
 mod flex;
 mod netaudio;
 mod olivia;
+mod packet;
 mod psk31;
 mod rig;
 mod rtty;
