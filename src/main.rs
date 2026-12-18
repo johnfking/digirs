@@ -6,6 +6,7 @@ mod cw;
 mod domino_varicode;
 mod dominoex;
 mod dsp;
+mod fec;
 mod mfsk;
 mod mfsk_varicode;
 mod flex;

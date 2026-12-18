@@ -6,6 +6,7 @@
 //! magnitude, so any audio start time works.
 
 use crate::dsp::{RATE, TAU};
+use crate::fec::{Encoder as ConvEncoder, Interleaver, Viterbi, K7};
 use crate::mfsk_varicode::VARICODE;
 use serde::{Deserialize, Serialize};
 
@@ -59,13 +60,6 @@ impl Config {
     }
 }
 
-fn parity(x: u32) -> u32 {
-    x.count_ones() & 1
-}
-
-const POLY1: u32 = 0x6d;
-const POLY2: u32 = 0x4f;
-
 fn gray_encode(n: usize) -> usize {
     n ^ (n >> 1)
 }
@@ -79,111 +73,6 @@ fn gray_decode(mut n: usize) -> usize {
     r
 }
 
-// ---------------------------------------------------------------- interleaver
-
-struct Interleaver {
-    size: usize,
-    depth: usize,
-    fwd: bool,
-    table: Vec<u8>,
-}
-
-impl Interleaver {
-    fn new(size: usize, depth: usize, fwd: bool) -> Self {
-        let fill = if fwd { 0 } else { 128 };
-        Self { size, depth, fwd, table: vec![fill; size * size * depth] }
-    }
-
-    fn symbols(&mut self, syms: &mut [u8]) {
-        let n = self.size;
-        for k in 0..self.depth {
-            let base = n * n * k;
-            for i in 0..n {
-                let row = base + n * i;
-                for j in 0..n - 1 {
-                    self.table[row + j] = self.table[row + j + 1];
-                }
-                self.table[row + n - 1] = syms[i];
-            }
-            for i in 0..n {
-                let row = base + n * i;
-                syms[i] = if self.fwd { self.table[row + n - i - 1] } else { self.table[row + i] };
-            }
-        }
-    }
-
-    fn bits(&mut self, v: u32) -> u32 {
-        let n = self.size;
-        let mut syms: Vec<u8> = (0..n).map(|i| ((v >> (n - i - 1)) & 1) as u8).collect();
-        self.symbols(&mut syms);
-        syms.iter().fold(0, |acc, &b| (acc << 1) | b as u32)
-    }
-}
-
-// -------------------------------------------------------------------- viterbi
-
-const PATH: usize = 128;
-const TRACE: usize = 45;
-
-struct Viterbi {
-    metrics: Vec<[i32; 64]>,
-    hist: Vec<[u8; 64]>,
-    ptr: usize,
-    output: [u8; 128],
-}
-
-impl Viterbi {
-    fn new() -> Self {
-        let mut output = [0u8; 128];
-        for (i, o) in output.iter_mut().enumerate() {
-            *o = (parity(POLY1 & i as u32) | (parity(POLY2 & i as u32) << 1)) as u8;
-        }
-        Self { metrics: vec![[0; 64]; PATH], hist: vec![[0; 64]; PATH], ptr: 0, output }
-    }
-
-    /// Feed one pair of soft symbols (128 = unknown, >128 leans to 1). Returns the decoded bit,
-    /// delayed by the traceback depth, and the growth of the best path metric.
-    fn decode(&mut self, sym: [u8; 2]) -> (bool, i32) {
-        let m = |bit: bool, s: u8| -> i32 { if bit { s as i32 - 128 } else { 128 - s as i32 } };
-        let mut met = [0i32; 4];
-        for (o, slot) in met.iter_mut().enumerate() {
-            *slot = m(o & 2 != 0, sym[1]) + m(o & 1 != 0, sym[0]);
-        }
-        let cur = self.ptr;
-        let prev = (cur + PATH - 1) % PATH;
-        let mut best = i32::MIN;
-        for n in 0..64usize {
-            let (s0, s1) = (n, n + 64);
-            let (p0, p1) = (s0 >> 1, s1 >> 1);
-            let m0 = self.metrics[prev][p0] + met[self.output[s0] as usize];
-            let m1 = self.metrics[prev][p1] + met[self.output[s1] as usize];
-            if m0 > m1 {
-                self.metrics[cur][n] = m0;
-                self.hist[cur][n] = p0 as u8;
-                best = best.max(m0);
-            } else {
-                self.metrics[cur][n] = m1;
-                self.hist[cur][n] = p1 as u8;
-                best = best.max(m1);
-            }
-        }
-        let mut state = 0usize;
-        for n in 0..64 {
-            self.metrics[cur][n] -= best; // keep the numbers small
-            if self.metrics[cur][n] == 0 {
-                state = n;
-            }
-        }
-        let mut p = cur;
-        for _ in 0..TRACE {
-            state = self.hist[p][state] as usize;
-            p = (p + PATH - 1) % PATH;
-        }
-        self.ptr = (cur + 1) % PATH;
-        (state & 1 != 0, best)
-    }
-}
-
 // ------------------------------------------------------------------- transmit
 
 pub struct Modulator {
@@ -193,8 +82,7 @@ pub struct Modulator {
 
 struct Encoder {
     spec: &'static Spec,
-    shreg: u32,
-    out_tab: [u8; 128],
+    conv: ConvEncoder,
     inlv: Interleaver,
     bitshreg: u32,
     bitstate: usize,
@@ -203,14 +91,9 @@ struct Encoder {
 
 impl Encoder {
     fn new(spec: &'static Spec) -> Self {
-        let mut out_tab = [0u8; 128];
-        for (i, o) in out_tab.iter_mut().enumerate() {
-            *o = (parity(POLY1 & i as u32) | (parity(POLY2 & i as u32) << 1)) as u8;
-        }
         Self {
             spec,
-            shreg: 0,
-            out_tab,
+            conv: ConvEncoder::new(K7),
             inlv: Interleaver::new(spec.symbits, spec.depth, true),
             bitshreg: 0,
             bitstate: 0,
@@ -219,8 +102,7 @@ impl Encoder {
     }
 
     fn bit(&mut self, bit: bool) {
-        self.shreg = (self.shreg << 1) | bit as u32;
-        let data = self.out_tab[(self.shreg & 0x7f) as usize] as u32;
+        let data = self.conv.encode(bit);
         for i in 0..2 {
             self.bitshreg = (self.bitshreg << 1) | ((data >> i) & 1);
             self.bitstate += 1;
@@ -353,8 +235,8 @@ impl Demodulator {
             quality: 0.0,
             locked: false,
             inlv: Interleaver::new(s.symbits, s.depth, false),
-            dec1: Viterbi::new(),
-            dec2: Viterbi::new(),
+            dec1: Viterbi::new(K7, 45),
+            dec2: Viterbi::new(K7, 45),
             met1: 0.0,
             met2: 0.0,
             pair: [128; 2],
@@ -619,25 +501,6 @@ mod tests {
         for n in 0..64 {
             assert_eq!(gray_decode(gray_encode(n)), n);
         }
-    }
-
-    #[test]
-    fn viterbi_decodes_clean_stream() {
-        let msg: Vec<bool> = (0..200).map(|i| (i * 7 + i / 3) % 5 < 2).collect();
-        let mut shreg = 0u32;
-        let mut v = Viterbi::new();
-        let mut out = Vec::new();
-        for (k, &b) in msg.iter().chain([false; 80].iter()).enumerate() {
-            shreg = (shreg << 1) | b as u32;
-            let o = parity(POLY1 & (shreg & 0x7f)) | (parity(POLY2 & (shreg & 0x7f)) << 1);
-            let sym = [if o & 1 != 0 { 255 } else { 0 }, if o & 2 != 0 { 255 } else { 0 }];
-            let (bit, _) = v.decode(sym);
-            if k >= TRACE {
-                out.push(bit);
-            }
-        }
-        // after the traceback delay we should read the original stream back
-        assert_eq!(&out[..msg.len() - TRACE.min(msg.len())], &msg[..msg.len() - TRACE.min(msg.len())]);
     }
 
     #[test]
