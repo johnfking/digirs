@@ -3,6 +3,7 @@ use crate::cw;
 use crate::dominoex;
 use crate::mfsk;
 use crate::olivia;
+use crate::thor;
 use crate::psk31;
 use crate::rig::{self, Method, Rig, RigCfg};
 use crate::rtty;
@@ -29,10 +30,11 @@ pub enum Mode {
     Cw,
     Mfsk,
     Domino,
+    Thor,
 }
 
 impl Mode {
-    const ALL: [Mode; 7] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino];
+    const ALL: [Mode; 8] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -56,6 +58,7 @@ impl Mode {
             Mode::Cw => "CW",
             Mode::Mfsk => "MFSK16",
             Mode::Domino => "DominoEX 16",
+            Mode::Thor => "THOR 16",
         }
     }
 }
@@ -115,6 +118,8 @@ impl Mode {
             Mode::Mfsk => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
             // DominoEX activity frequencies (approximate: check the band plan)
             Mode::Domino => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
+            // THOR activity frequencies (approximate: check the band plan)
+            Mode::Thor => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
             // Olivia and Contestia share their activity frequencies
             Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
         }
@@ -182,6 +187,8 @@ struct Settings {
     #[serde(default)]
     domino: dominoex::Config,
     #[serde(default)]
+    thor: thor::Config,
+    #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
     #[serde(default)]
@@ -223,6 +230,7 @@ impl Default for Settings {
             cw_wpm: 20,
             mfsk: mfsk::Config::default(),
             domino: dominoex::Config::default(),
+            thor: thor::Config::default(),
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -298,6 +306,7 @@ pub struct App {
     cw: cw::Demodulator,
     mfsk: mfsk::Demodulator,
     domino: dominoex::Demodulator,
+    thor: thor::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -345,6 +354,7 @@ impl App {
                     "cw" => Mode::Cw,
                     "mfsk" => Mode::Mfsk,
                     "domino" | "dominoex" => Mode::Domino,
+                    "thor" => Mode::Thor,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -377,6 +387,7 @@ impl App {
             cw: cw::Demodulator::new(s.cw_wpm, s.freq),
             mfsk: mfsk::Demodulator::new(s.mfsk, s.freq),
             domino: dominoex::Demodulator::new(s.domino, s.freq),
+            thor: thor::Demodulator::new(s.thor, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -402,6 +413,7 @@ impl App {
             Mode::Rtty => format!("RTTY {}", self.s.rtty.baud as u32),
             Mode::Mfsk => self.s.mfsk.spec().name.to_string(),
             Mode::Domino => self.s.domino.spec().name.to_string(),
+            Mode::Thor => self.s.thor.spec().name.to_string(),
             _ => m.label().to_string(),
         }
     }
@@ -482,6 +494,35 @@ impl App {
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
             }
+            Mode::Thor => {
+                let cur = self.s.thor;
+                let mut cfg = cur;
+                egui::ComboBox::from_id_source((scope, "thor_variant"))
+                    .selected_text(thor::SPECS[cfg.index].name)
+                    .show_ui(ui, |ui| {
+                        for (i, sp) in thor::SPECS.iter().enumerate() {
+                            ui.selectable_value(&mut cfg.index, i, sp.name);
+                        }
+                    });
+                if cfg != cur {
+                    self.s.thor = cfg;
+                    self.thor = thor::Demodulator::new(cfg, self.s.freq);
+                }
+                let c = self.s.thor;
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {} tones, {:.1} Hz apart, {:.0} Hz wide, {:.1} baud, ~{:.1} chars/s, with error correction. Both stations must use the same variant.",
+                        c.spec().name,
+                        crate::ifk::NUMTONES,
+                        c.tone_spacing(),
+                        c.bandwidth(),
+                        c.baud(),
+                        c.chars_per_second()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
             Mode::Domino => {
                 let cur = self.s.domino;
                 let mut cfg = cur;
@@ -501,7 +542,7 @@ impl App {
                     RichText::new(format!(
                         "{}: {} tones, {:.1} Hz apart, {:.0} Hz wide, {:.1} baud, ~{:.1} chars/s. Tuning does not need to be exact: DominoEX sends tone steps.",
                         c.spec().name,
-                        dominoex::NUMTONES,
+                        crate::ifk::NUMTONES,
                         c.tone_spacing(),
                         c.bandwidth(),
                         c.baud(),
@@ -595,6 +636,7 @@ impl App {
         self.cw.set_freq(self.s.freq);
         self.mfsk.set_freq(self.s.freq);
         self.domino.set_freq(self.s.freq);
+        self.thor.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -647,6 +689,7 @@ impl App {
             Mode::Cw => cw::Modulator::new(self.s.cw_wpm, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Domino => dominoex::Modulator::new(self.s.domino, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Thor => thor::Modulator::new(self.s.thor, self.s.freq).transmit_text(&text, self.s.tx_level),
         };
         if self.s.rig.method != Method::None {
             let st = self.rig.as_ref().map(|r| r.status());
@@ -702,6 +745,7 @@ impl App {
                 Mode::Cw => self.cw.process(&samples, &mut out),
                 Mode::Mfsk => self.mfsk.process(&samples, &mut out),
                 Mode::Domino => self.domino.process(&samples, &mut out),
+                Mode::Thor => self.thor.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -754,6 +798,14 @@ impl eframe::App for App {
                 if self.s.mode == Mode::Mfsk {
                     let (txt, col) = if self.mfsk.locked() {
                         (format!("• signal  {:.0}%", self.mfsk.quality() * 100.0), Color32::from_rgb(70, 200, 120))
+                    } else {
+                        ("• no signal".to_string(), Color32::GRAY)
+                    };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
+                if self.s.mode == Mode::Thor {
+                    let (txt, col) = if self.thor.locked() {
+                        (format!("• signal  {:.0}%", self.thor.quality() * 100.0), Color32::from_rgb(70, 200, 120))
                     } else {
                         ("• no signal".to_string(), Color32::GRAY)
                     };
@@ -1386,6 +1438,16 @@ impl App {
             }
             Mode::Cw => {
                 let (a, b) = (hz_to_x(f - 50.0), hz_to_x(f + 50.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Thor => {
+                let half = self.s.thor.bandwidth() / 2.0;
+                let (a, b) = (hz_to_x(f - half), hz_to_x(f + half));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,

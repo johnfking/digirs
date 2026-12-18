@@ -7,10 +7,9 @@
 
 use crate::domino_varicode::VARICODE;
 use crate::dsp::{RATE, TAU};
+use crate::ifk::{Front, NUMTONES};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-
-pub const NUMTONES: usize = 18;
 
 pub struct Spec {
     pub name: &'static str,
@@ -132,17 +131,7 @@ impl Modulator {
 pub struct Demodulator {
     cfg: Config,
     center: f32,
-    mix_phase: f64,
-    ring: Vec<(f64, f64)>,
-    ring_pos: usize,
-    twiddle: Vec<(f64, f64)>,
-    bins: Vec<(f64, f64)>,
-    sync_avg: Vec<f32>,
-    best: usize,
-    pos: usize,
-    quality: f32,
-    locked: bool,
-    since_lock: usize,
+    front: Front,
     prev_tone: Option<usize>,
     buf: Vec<u8>, // nibbles of the character being received
     decode: HashMap<u16, usize>,
@@ -155,13 +144,6 @@ pub struct Demodulator {
 impl Demodulator {
     pub fn new(cfg: Config, center: f32) -> Self {
         let s = cfg.spec();
-        let basetone = ((1000.0 * s.symlen as f32 / RATE).round() as usize).max(2);
-        let twiddle = (0..NUMTONES)
-            .map(|k| {
-                let a = std::f64::consts::TAU * (basetone + k * s.spaced) as f64 / s.symlen as f64;
-                (a.cos(), a.sin())
-            })
-            .collect();
         let mut decode = HashMap::new();
         for c in 0..512usize {
             let (code, len) = nibbles(c);
@@ -176,17 +158,7 @@ impl Demodulator {
         Self {
             cfg,
             center,
-            mix_phase: 0.0,
-            ring: vec![(0.0, 0.0); s.symlen],
-            ring_pos: 0,
-            twiddle,
-            bins: vec![(0.0, 0.0); NUMTONES],
-            sync_avg: vec![0.0; s.symlen],
-            best: 0,
-            pos: 0,
-            quality: 0.0,
-            locked: false,
-            since_lock: 0,
+            front: Front::new(s.symlen, s.spaced),
             prev_tone: None,
             buf: Vec::new(),
             decode,
@@ -202,109 +174,36 @@ impl Demodulator {
     }
 
     pub fn locked(&self) -> bool {
-        self.locked
+        self.front.locked()
     }
 
     pub fn quality(&self) -> f32 {
-        self.quality
+        self.front.quality()
     }
 
     pub fn process(&mut self, samples: &[f32], text: &mut String) {
-        let s = self.cfg.spec();
-        let n = s.symlen;
-        let bin_hz = RATE as f64 / n as f64;
-        let basetone = ((1000.0 * n as f32 / RATE).round() as usize).max(2);
-        // tone 0 sits half a tone spacing above the bottom of the band; shift it onto bin `basetone`
+        // tone 0 sits half a tone spacing above the bottom of the band
         let f0 = self.center as f64 - self.cfg.bandwidth() as f64 / 2.0 + 0.5 * self.cfg.tone_spacing() as f64;
-        let w = std::f64::consts::TAU * (f0 - basetone as f64 * bin_hz) / RATE as f64;
-        for &x in samples {
-            let z = (x as f64 * self.mix_phase.cos(), -(x as f64) * self.mix_phase.sin());
-            self.mix_phase += w;
-            if self.mix_phase > std::f64::consts::TAU {
-                self.mix_phase -= std::f64::consts::TAU;
-            } else if self.mix_phase < 0.0 {
-                self.mix_phase += std::f64::consts::TAU;
-            }
-            let old = self.ring[self.ring_pos];
-            self.ring[self.ring_pos] = z;
-            self.ring_pos = (self.ring_pos + 1) % n;
-
-            let mut mx = 0.0f64;
-            for (b, &(wr, wi)) in self.bins.iter_mut().zip(&self.twiddle) {
-                let (ar, ai) = (b.0 + z.0 - old.0, b.1 + z.1 - old.1);
-                *b = (ar * wr - ai * wi, ar * wi + ai * wr);
-                mx = mx.max(b.0 * b.0 + b.1 * b.1);
-            }
-            let alpha = if self.since_lock < 40 { 0.25 } else { 0.03 };
-            let a = &mut self.sync_avg[self.pos];
-            *a += alpha * (mx.sqrt() as f32 - *a);
-
-            if self.pos == self.best {
-                self.symbol(text);
-                self.pick_timing();
-            }
-            self.pos = (self.pos + 1) % n;
+        let mut ticks: Vec<(usize, bool, bool)> = Vec::new();
+        self.front.process(samples, f0, |t| ticks.push((t.tone, t.locked, t.new_lock)));
+        for (tone, locked, new_lock) in ticks {
+            self.symbol(tone, locked, new_lock, text);
         }
     }
 
-    fn pick_timing(&mut self) {
-        let n = self.sync_avg.len();
-        let width = (n / 100).clamp(2, 12);
-        let smooth = |p: usize| -> f32 {
-            let mut t = 0.0;
-            for d in 0..=2 * width {
-                t += self.sync_avg[(p + n + d - width) % n];
-            }
-            t
-        };
-        let mut best = self.best;
-        let mut bv = smooth(best);
-        // step by a few samples: the peak is broad, and this keeps the search cheap for long symbols
-        let step = (n / 512).max(1);
-        let mut p = 0;
-        while p < n {
-            let v = smooth(p);
-            if v > bv * 1.08 {
-                best = p;
-                bv = v;
-            }
-            p += step;
-        }
-        self.best = best;
-    }
-
-    fn symbol(&mut self, text: &mut String) {
-        let mags: Vec<f64> = self.bins.iter().map(|b| (b.0 * b.0 + b.1 * b.1).sqrt()).collect();
-        let sum: f64 = mags.iter().sum::<f64>().max(1e-12);
-        let avg = sum / NUMTONES as f64;
-        let (mut tone, mut mx) = (0usize, 0.0f64);
-        for (i, &m) in mags.iter().enumerate() {
-            if m > mx {
-                mx = m;
-                tone = i;
-            }
-        }
-        let q = (((mx / avg) - 1.0) / (NUMTONES as f64 - 1.0)) as f32;
-        self.quality += 0.15 * (q - self.quality);
-        if !self.locked && self.quality > 0.3 {
-            self.locked = true;
-            self.since_lock = 0;
+    fn symbol(&mut self, tone: usize, locked: bool, new_lock: bool, text: &mut String) {
+        if new_lock {
             self.prev_tone = None;
             self.buf.clear();
             self.armed = false;
             self.nuls = 0;
             self.pending.clear();
             self.pending_syms = 0;
-            self.sync_avg.iter_mut().for_each(|v| *v = 0.0);
-        } else if self.locked && self.quality < 0.18 {
-            self.locked = false;
         }
-        if !self.locked {
+        if !locked {
             self.prev_tone = None;
             return;
         }
-        self.since_lock += 1;
-
         let Some(prev) = self.prev_tone.replace(tone) else { return };
         let c = (tone as i32 - prev as i32 - 2).rem_euclid(NUMTONES as i32) as u8;
         if c >= 16 {

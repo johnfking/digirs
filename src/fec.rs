@@ -63,6 +63,12 @@ impl Interleaver {
         }
     }
 
+    /// Forget everything in flight (receive side: back to "no information").
+    pub fn reset(&mut self) {
+        let fill = if self.fwd { 0 } else { 128 };
+        self.table.iter_mut().for_each(|v| *v = fill);
+    }
+
     pub fn bits(&mut self, v: u32) -> u32 {
         let n = self.size;
         let mut syms: Vec<u8> = (0..n).map(|i| ((v >> (n - i - 1)) & 1) as u8).collect();
@@ -94,6 +100,12 @@ impl Viterbi {
             hist: vec![0; path * nstates],
             ptr: 0,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.metrics.iter_mut().for_each(|v| *v = 0);
+        self.hist.iter_mut().for_each(|v| *v = 0);
+        self.ptr = 0;
     }
 
     /// Feed one pair of soft symbols (128 = unknown, above 128 leans to 1). Returns the decoded bit,

@@ -7,6 +7,7 @@ mod domino_varicode;
 mod dominoex;
 mod dsp;
 mod fec;
+mod ifk;
 mod mfsk;
 mod mfsk_varicode;
 mod flex;
@@ -15,6 +16,7 @@ mod olivia;
 mod psk31;
 mod rig;
 mod rtty;
+mod thor;
 mod varicode_table;
 mod waterfall;
 
