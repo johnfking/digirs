@@ -22,16 +22,21 @@ pub enum Mode {
     Psk31,
     Rtty,
     Olivia,
+    Contestia,
 }
 
 impl Mode {
-    const ALL: [Mode; 3] = [Mode::Psk31, Mode::Rtty, Mode::Olivia];
+    const ALL: [Mode; 4] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia];
 
     fn index(self) -> usize {
+        Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+
+    /// Audio carrier (Hz) a mode starts at: wide modes are centred, narrow ones sit low.
+    fn default_freq(self) -> f32 {
         match self {
-            Mode::Psk31 => 0,
-            Mode::Rtty => 1,
-            Mode::Olivia => 2,
+            Mode::Psk31 => 1000.0,
+            _ => 1500.0,
         }
     }
 
@@ -40,6 +45,7 @@ impl Mode {
             Mode::Psk31 => "BPSK31",
             Mode::Rtty => "RTTY 45",
             Mode::Olivia => "Olivia",
+            Mode::Contestia => "Contestia",
         }
     }
 }
@@ -93,7 +99,8 @@ impl Mode {
         match self {
             Mode::Psk31 => [3.580, 7.070, 10.142, 14.070, 18.100, 21.070, 24.920, 28.120],
             Mode::Rtty => [3.580, 7.080, 10.140, 14.080, 18.100, 21.080, 24.920, 28.080],
-            Mode::Olivia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
+            // Olivia and Contestia share their activity frequencies
+            Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
         }
     }
 }
@@ -116,8 +123,8 @@ impl Default for Sections {
     }
 }
 
-fn default_mode_freqs() -> [f32; 3] {
-    [1000.0, 1500.0, 1500.0]
+fn default_contestia() -> olivia::Config {
+    olivia::Config::contestia_default()
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -144,8 +151,24 @@ struct Settings {
     #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
-    #[serde(default = "default_mode_freqs")]
-    mode_freqs: [f32; 3],
+    #[serde(default)]
+    mode_freqs: Vec<f32>,
+    #[serde(default = "default_contestia")]
+    contestia: olivia::Config,
+}
+
+impl Settings {
+    fn freq_for(&self, m: Mode) -> f32 {
+        self.mode_freqs.get(m.index()).copied().unwrap_or_else(|| m.default_freq())
+    }
+
+    fn set_freq_for(&mut self, m: Mode, f: f32) {
+        while self.mode_freqs.len() < Mode::ALL.len() {
+            let next = Mode::ALL[self.mode_freqs.len()];
+            self.mode_freqs.push(next.default_freq());
+        }
+        self.mode_freqs[m.index()] = f;
+    }
 }
 
 impl Default for Settings {
@@ -164,7 +187,8 @@ impl Default for Settings {
             olivia: olivia::Config::default(),
             rtty: rtty::Config::default(),
             sections: Sections::default(),
-            mode_freqs: default_mode_freqs(),
+            mode_freqs: Vec::new(),
+            contestia: olivia::Config::contestia_default(),
             afc: true,
             floor_db: -95.0,
             ceil_db: -35.0,
@@ -233,6 +257,7 @@ pub struct App {
     psk: psk31::Demodulator,
     rtty: rtty::Demodulator,
     olivia: olivia::Demodulator,
+    contestia: olivia::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -276,9 +301,10 @@ impl App {
                 s.mode = match m.as_str() {
                     "rtty" => Mode::Rtty,
                     "olivia" => Mode::Olivia,
+                    "contestia" => Mode::Contestia,
                     _ => Mode::Psk31,
                 };
-                s.freq = s.mode_freqs[s.mode.index()];
+                s.freq = s.freq_for(s.mode);
             }
         }
         let mut audio = Audio::new();
@@ -304,6 +330,7 @@ impl App {
             notice: None,
             rtty: rtty::Demodulator::new(s.rtty, s.freq),
             olivia: olivia::Demodulator::new(s.olivia, s.freq),
+            contestia: olivia::Demodulator::new(s.contestia, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -324,9 +351,9 @@ impl App {
 
     fn select_mode(&mut self, m: Mode) {
         if m != self.s.mode {
-            self.s.mode_freqs[self.s.mode.index()] = self.s.freq;
+            self.s.set_freq_for(self.s.mode, self.s.freq);
             self.s.mode = m;
-            let f = self.s.mode_freqs[m.index()];
+            let f = self.s.freq_for(m);
             self.set_freq(f);
         }
     }
@@ -335,12 +362,12 @@ impl App {
     /// settings window (any mode). `scope` keeps widget ids apart when both are on screen.
     fn mode_controls(&mut self, ui: &mut egui::Ui, m: Mode, scope: &str, with_freq: bool) {
         if with_freq {
-            let mut f = if m == self.s.mode { self.s.freq } else { self.s.mode_freqs[m.index()] };
+            let mut f = if m == self.s.mode { self.s.freq } else { self.s.freq_for(m) };
             if ui.add(egui::Slider::new(&mut f, 200.0..=2800.0).text("Audio Hz")).changed() {
                 if m == self.s.mode {
                     self.set_freq(f);
                 } else {
-                    self.s.mode_freqs[m.index()] = f.round();
+                    self.s.set_freq_for(m, f.round());
                 }
             }
         }
@@ -375,8 +402,9 @@ impl App {
                 }
                 ui.label(RichText::new("Amateur RTTY is normally 45.45 baud / 170 Hz.").small().weak());
             }
-            Mode::Olivia => {
-                let cur = self.s.olivia;
+            Mode::Olivia | Mode::Contestia => {
+                let contestia = m == Mode::Contestia;
+                let cur = if contestia { self.s.contestia } else { self.s.olivia };
                 let mut cfg = cur;
                 egui::ComboBox::from_id_source((scope, "olivia_tones"))
                     .selected_text(format!("{} tones", cfg.tones))
@@ -393,17 +421,25 @@ impl App {
                         }
                     });
                 if cfg != cur {
-                    self.s.olivia = cfg.normalized();
-                    self.olivia = olivia::Demodulator::new(self.s.olivia, self.s.freq);
+                    let cfg = cfg.normalized();
+                    if contestia {
+                        self.s.contestia = cfg;
+                        self.contestia = olivia::Demodulator::new(cfg, self.s.freq);
+                    } else {
+                        self.s.olivia = cfg;
+                        self.olivia = olivia::Demodulator::new(cfg, self.s.freq);
+                    }
                 }
-                let c = self.s.olivia;
+                let c = if contestia { self.s.contestia } else { self.s.olivia };
                 ui.label(
                     RichText::new(format!(
-                        "Olivia {}/{}: {:.1} baud, ~{:.1} chars/s. Both stations must use the same tones/bandwidth.",
+                        "{} {}/{}: {:.1} baud, ~{:.1} chars/s. Both stations must use the same tones/bandwidth.{}",
+                        m.label(),
                         c.tones,
                         c.bandwidth,
                         c.baud(),
-                        c.chars_per_second()
+                        c.chars_per_second(),
+                        if contestia { " Upper-case letters, digits and basic punctuation only." } else { "" }
                     ))
                     .small()
                     .weak(),
@@ -414,10 +450,11 @@ impl App {
 
     fn set_freq(&mut self, f: f32) {
         self.s.freq = f.clamp(200.0, MAX_HZ - 200.0).round();
-        self.s.mode_freqs[self.s.mode.index()] = self.s.freq;
+        self.s.set_freq_for(self.s.mode, self.s.freq);
         self.psk.set_freq(self.s.freq);
         self.rtty.set_freq(self.s.freq);
         self.olivia.set_freq(self.s.freq);
+        self.contestia.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -466,6 +503,7 @@ impl App {
             Mode::Psk31 => psk31::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Rtty => rtty::Modulator::new(self.s.rtty, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
+            Mode::Contestia => olivia::Modulator::new(self.s.contestia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
         };
         if self.s.rig.method != Method::None {
             let st = self.rig.as_ref().map(|r| r.status());
@@ -517,6 +555,7 @@ impl App {
                 Mode::Psk31 => self.psk.process(&samples, &mut out),
                 Mode::Rtty => self.rtty.process(&samples, &mut out),
                 Mode::Olivia => self.olivia.process(&samples, &mut out),
+                Mode::Contestia => self.contestia.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -562,9 +601,10 @@ impl eframe::App for App {
                     let (txt, col) = if self.rtty.locked() { ("• signal", Color32::from_rgb(70, 200, 120)) } else { ("• no signal", Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
                 }
-                if self.s.mode == Mode::Olivia {
-                    let (txt, col) = if self.olivia.locked() {
-                        (format!("• sync  S/N {:.1}  {:+.0} Hz", self.olivia.snr(), self.olivia.freq_offset_hz()), Color32::from_rgb(70, 200, 120))
+                if matches!(self.s.mode, Mode::Olivia | Mode::Contestia) {
+                    let d = if self.s.mode == Mode::Olivia { &self.olivia } else { &self.contestia };
+                    let (txt, col) = if d.locked() {
+                        (format!("• sync  S/N {:.1}  {:+.0} Hz", d.snr(), d.freq_offset_hz()), Color32::from_rgb(70, 200, 120))
                     } else {
                         ("• no sync".to_string(), Color32::GRAY)
                     };
@@ -1020,12 +1060,12 @@ if self.s.sections.macros {
                             self.settings_tab = m.index();
                         }
                     }
-                    if ui.selectable_label(self.settings_tab == 3, "Panels").clicked() {
-                        self.settings_tab = 3;
+                    if ui.selectable_label(self.settings_tab == Mode::ALL.len(), "Panels").clicked() {
+                        self.settings_tab = Mode::ALL.len();
                     }
                 });
                 ui.separator();
-                if self.settings_tab < 3 {
+                if self.settings_tab < Mode::ALL.len() {
                     let m = Mode::ALL[self.settings_tab];
                     ui.label(RichText::new(format!("{} settings, whichever mode is active", m.label())).small().weak());
                     ui.add_space(4.0);
@@ -1174,8 +1214,9 @@ impl App {
                 );
                 painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
             }
-            Mode::Olivia => {
-                let half = self.s.olivia.bandwidth as f32 / 2.0;
+            Mode::Olivia | Mode::Contestia => {
+                let cfg = if self.s.mode == Mode::Olivia { self.s.olivia } else { self.s.contestia };
+                let half = cfg.bandwidth as f32 / 2.0;
                 let (a, b) = (hz_to_x(f - half), hz_to_x(f + half));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),

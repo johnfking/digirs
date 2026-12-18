@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use crate::dsp::{RATE, TAU};
 
-const SCRAMBLE: u64 = 0xE257_E6D0_2915_74EC;
-const SPB: usize = 64; // symbols per FEC block (7 bits per character => 2^6)
-const NSHIFT: usize = 13;
+const SCRAMBLE_OLIVIA: u64 = 0xE257_E6D0_2915_74EC;
+const SCRAMBLE_CONTESTIA: u64 = 0xEDB8_8320;
+const MAX_SPB: usize = 64; // Olivia: 7 bits per character => 64 symbols per FEC block; Contestia: 6 bits => 32
 const CARRIER_SEPAR: usize = 2;
 const SLICES: usize = 2; // FFT slices per symbol
 
@@ -24,11 +24,14 @@ const SLICES: usize = 2; // FFT slices per symbol
 pub struct Config {
     pub tones: usize,
     pub bandwidth: usize,
+    /// Contestia: the same modem with a 6-bit (upper-case) character set and shorter FEC blocks
+    #[serde(default)]
+    pub contestia: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { tones: 32, bandwidth: 1000 }
+        Config { tones: 32, bandwidth: 1000, contestia: false }
     }
 }
 
@@ -37,11 +40,24 @@ fn log2(x: usize) -> usize {
 }
 
 impl Config {
+    pub fn contestia_default() -> Config {
+        Config { tones: 16, bandwidth: 500, contestia: true }
+    }
+    /// symbols per FEC block
+    pub fn spb(&self) -> usize {
+        if self.contestia { 32 } else { 64 }
+    }
+    fn scramble(&self) -> u64 {
+        if self.contestia { SCRAMBLE_CONTESTIA } else { SCRAMBLE_OLIVIA }
+    }
+    fn nshift(&self) -> usize {
+        if self.contestia { 5 } else { 13 }
+    }
     /// Snap to the allowed values: tones 2..=256 (power of 2), bandwidth 125..=2000 (125 * 2^n).
     pub fn normalized(self) -> Config {
         let tones = 1usize << log2(self.tones.clamp(2, 256));
         let bw = 125usize << log2(self.bandwidth.clamp(125, 2000) / 125);
-        Config { tones, bandwidth: bw }
+        Config { tones, bandwidth: bw, contestia: self.contestia }
     }
     pub fn bits(&self) -> usize {
         log2(self.tones)
@@ -56,7 +72,7 @@ impl Config {
         RATE / self.symbol_separ() as f32
     }
     pub fn block_seconds(&self) -> f32 {
-        (SPB * self.symbol_separ()) as f32 / RATE
+        (self.spb() * self.symbol_separ()) as f32 / RATE
     }
     pub fn chars_per_second(&self) -> f32 {
         self.bits() as f32 / self.block_seconds()
@@ -121,29 +137,50 @@ fn ifht(d: &mut [f32]) {
 
 // --------------------------------------------------------------------- encoder
 
-/// Encode `bits` characters (7 bits each) into 64 symbols of `bits` bits.
-fn encode_block(chars: &[u8], bits: usize) -> [u8; SPB] {
-    let mut out = [0u8; SPB];
-    let mut buf = [0f32; SPB];
+/// Map a text byte to the character code carried by the FEC block.
+fn char_code(b: u8, contestia: bool) -> u8 {
+    if contestia {
+        let c = b.to_ascii_uppercase();
+        match c {
+            b' ' => 59,
+            b'\r' => 60,
+            b'\n' | 0 => 0,
+            8 => 61,
+            33..=90 => c - 32,
+            _ => b'?' - 32,
+        }
+    } else if b < 128 {
+        b
+    } else {
+        b'.'
+    }
+}
+
+/// Encode `bits` character codes into `cfg.spb()` symbols of `bits` bits.
+fn encode_block(chars: &[u8], bits: usize, cfg: &Config) -> Vec<u8> {
+    let spb = cfg.spb();
+    let mut out = vec![0u8; spb];
+    let mut buf = vec![0f32; spb];
+    let mask = if cfg.contestia { 63 } else { 127 };
     for freq_bit in 0..bits {
-        let c = (chars.get(freq_bit).copied().unwrap_or(0) & 127) as usize;
+        let c = (chars.get(freq_bit).copied().unwrap_or(0) & mask) as usize;
         buf.fill(0.0);
-        if c < SPB {
+        if c < spb {
             buf[c] = 1.0;
         } else {
-            buf[c - SPB] = -1.0;
+            buf[c - spb] = -1.0;
         }
         ifht(&mut buf);
         // scramble
-        let mut code_bit = (freq_bit * NSHIFT) & (SPB - 1);
+        let mut code_bit = (freq_bit * cfg.nshift()) & (spb - 1);
         for v in buf.iter_mut() {
-            if SCRAMBLE & (1u64 << code_bit) != 0 {
+            if cfg.scramble() & (1u64 << code_bit) != 0 {
                 *v = -*v;
             }
-            code_bit = (code_bit + 1) & (SPB - 1);
+            code_bit = (code_bit + 1) & (spb - 1);
         }
         let mut rotate = 0;
-        for t in 0..SPB {
+        for t in 0..spb {
             if buf[t] < 0.0 {
                 let mut bit = freq_bit + rotate;
                 if bit >= bits {
@@ -230,14 +267,15 @@ impl Modulator {
     pub fn transmit_text(&mut self, text: &str, amp: f32, idle_blocks: usize) -> Vec<f32> {
         let bits = self.cfg.bits();
         let mut chars: Vec<u8> = vec![0];
-        chars.extend(text.bytes().map(|b| if b < 128 { b } else { b'.' }));
+        let contestia = self.cfg.contestia;
+        chars.extend(text.bytes().map(|b| char_code(b, contestia)));
         while chars.len() % bits != 0 {
             chars.push(0);
         }
         chars.extend(std::iter::repeat(0).take(idle_blocks * bits));
         let mut out = Vec::new();
         for block in chars.chunks(bits) {
-            for &sym in encode_block(block, bits).iter() {
+            for &sym in encode_block(block, bits, &self.cfg).iter() {
                 self.send(sym);
                 out.extend(self.output());
             }
@@ -254,17 +292,34 @@ impl Modulator {
 
 struct SoftDecoder {
     bits: usize,
+    spb: usize,
+    contestia: bool,
+    scramble: u64,
+    nshift: usize,
     buf: Vec<f32>,
     ptr: usize,
-    fht: [f32; SPB],
+    fht: Vec<f32>,
     chars: [u8; 8],
     signal: f32,
     noise: f32,
 }
 
 impl SoftDecoder {
-    fn new(bits: usize) -> Self {
-        Self { bits, buf: vec![0.0; SPB * bits], ptr: 0, fht: [0.0; SPB], chars: [0; 8], signal: 0.0, noise: 0.0 }
+    fn new(bits: usize, cfg: &Config) -> Self {
+        let spb = cfg.spb();
+        Self {
+            bits,
+            spb,
+            contestia: cfg.contestia,
+            scramble: cfg.scramble(),
+            nshift: cfg.nshift(),
+            buf: vec![0.0; spb * bits],
+            ptr: 0,
+            fht: vec![0.0; spb],
+            chars: [0; 8],
+            signal: 0.0,
+            noise: 0.0,
+        }
     }
 
     fn input(&mut self, sym: &[f32]) {
@@ -280,14 +335,15 @@ impl SoftDecoder {
     fn decode_char(&mut self, freq_bit: usize) {
         let len = self.buf.len();
         let (mut ptr, mut rot) = (self.ptr, freq_bit);
-        let mut code_bit = (freq_bit * NSHIFT) & (SPB - 1);
-        for t in 0..SPB {
+        let spb = self.spb;
+        let mut code_bit = (freq_bit * self.nshift) & (spb - 1);
+        for t in 0..spb {
             let mut bit = self.buf[ptr + rot];
-            if SCRAMBLE & (1u64 << code_bit) != 0 {
+            if self.scramble & (1u64 << code_bit) != 0 {
                 bit = -bit;
             }
             self.fht[t] = bit;
-            code_bit = (code_bit + 1) & (SPB - 1);
+            code_bit = (code_bit + 1) & (spb - 1);
             rot += 1;
             if rot >= self.bits {
                 rot -= self.bits;
@@ -297,7 +353,8 @@ impl SoftDecoder {
                 ptr -= len;
             }
         }
-        fht(&mut self.fht);
+        let spb = self.spb;
+        fht(&mut self.fht[..spb]);
         let (mut peak, mut pos, mut sqr) = (0f32, 0usize, 0f32);
         for (t, &s) in self.fht.iter().enumerate() {
             sqr += s * s;
@@ -308,11 +365,20 @@ impl SoftDecoder {
         }
         let mut c = pos as u8;
         if peak < 0.0 {
-            c += SPB as u8;
+            c += spb as u8;
         }
         sqr -= peak * peak;
+        if self.contestia && c > 0 {
+            // back from the 6-bit Contestia code to ASCII
+            c = match c {
+                59 => b' ',
+                60 => b'\r',
+                61 => 8,
+                _ => c + 32,
+            };
+        }
         self.chars[freq_bit] = c;
-        self.noise += sqr / (SPB - 1) as f32;
+        self.noise += sqr / (spb - 1) as f32;
         self.signal += peak.abs();
     }
 
@@ -586,7 +652,7 @@ impl Demodulator {
         let margin = 8usize.min(first_carrier).max(2);
         let width = (cfg.tones * CARRIER_SEPAR - 1) + 2 * margin;
         let freq_offsets = 2 * margin + 1;
-        let block_phases = SLICES * SPB;
+        let block_phases = SLICES * cfg.spb();
         let sync_integ = 4;
         let mut planner = FftPlanner::new();
         Self {
@@ -610,7 +676,7 @@ impl Demodulator {
             tap_ptr: 0,
             fbuf: vec![Complex::new(0.0, 0.0); sym_len],
             energy: [vec![0.0; width], vec![0.0; width]],
-            decoders: (0..SLICES * freq_offsets).map(|_| SoftDecoder::new(bits)).collect(),
+            decoders: (0..SLICES * freq_offsets).map(|_| SoftDecoder::new(bits, &cfg)).collect(),
             pipe: vec![vec![0u64; sync_integ * freq_offsets]; block_phases],
             pipe_ptr: vec![0; block_phases],
             sync_signal: vec![Lp3::default(); block_phases * freq_offsets],
@@ -665,7 +731,7 @@ impl Demodulator {
     /// Push silence through the pipeline so the last decoded block is released.
     pub fn flush(&mut self, text: &mut String) {
         let n = self.input_proc.n;
-        let flush_len = self.separ * SPB * self.sync_integ * 2;
+        let flush_len = self.separ * self.cfg.spb() * self.sync_integ * 2;
         let zeros = vec![0.0f32; n];
         // finish the partially filled window first
         let pad = (n - self.in_buf.len() % n) % n;
@@ -807,13 +873,13 @@ mod tests {
 
     #[test]
     fn config_matches_reference_table() {
-        let c = Config { tones: 32, bandwidth: 1000 }.normalized();
+        let c = Config { tones: 32, bandwidth: 1000, contestia: false }.normalized();
         assert_eq!(c.symbol_len(), 512);
         assert!((c.baud() - 31.25).abs() < 1e-3);
         assert!((c.block_seconds() - 2.048).abs() < 1e-3);
-        let c = Config { tones: 8, bandwidth: 250 }.normalized();
+        let c = Config { tones: 8, bandwidth: 250, contestia: false }.normalized();
         assert_eq!(c.symbol_len(), 1 << (3 + 7 - 1));
-        let c = Config { tones: 100, bandwidth: 3000 }.normalized();
+        let c = Config { tones: 100, bandwidth: 3000, contestia: false }.normalized();
         assert_eq!((c.tones, c.bandwidth), (64, 2000));
         assert_eq!(gray_to_binary(gray(173)), 173);
     }
@@ -835,8 +901,9 @@ mod tests {
     fn fec_roundtrip_all_tone_counts() {
         for bits in 1..=8usize {
             let chars: Vec<u8> = (0..bits).map(|i| b"Olivia73"[i % 8] as u8).collect();
-            let block = encode_block(&chars, bits);
-            let mut dec = SoftDecoder::new(bits);
+            let cfg = Config::default();
+            let block = encode_block(&chars, bits, &cfg);
+            let mut dec = SoftDecoder::new(bits, &cfg);
             for &sym in block.iter() {
                 let soft: Vec<f32> = (0..bits).map(|b| if sym & (1 << b) != 0 { -1.0 } else { 1.0 }).collect();
                 dec.input(&soft);
@@ -844,6 +911,50 @@ mod tests {
             dec.process();
             assert_eq!(&dec.chars[..bits], &chars[..], "bits={bits}");
         }
+    }
+
+    /// Contestia FEC: 6-bit character set (upper case only), shorter blocks, different scrambler.
+    #[test]
+    fn contestia_fec_roundtrip() {
+        let cfg = Config::contestia_default();
+        assert_eq!(cfg.spb(), 32);
+        for bits in 1..=8usize {
+            let text: Vec<u8> = (0..bits).map(|i| b"CQ DE W1AW 73!"[i % 14]).collect();
+            let codes: Vec<u8> = text.iter().map(|&b| char_code(b, true)).collect();
+            let block = encode_block(&codes, bits, &cfg);
+            assert_eq!(block.len(), 32);
+            let mut dec = SoftDecoder::new(bits, &cfg);
+            for &sym in block.iter() {
+                let soft: Vec<f32> = (0..bits).map(|b| if sym & (1 << b) != 0 { -1.0 } else { 1.0 }).collect();
+                dec.input(&soft);
+            }
+            dec.process();
+            assert_eq!(&dec.chars[..bits], &text[..], "bits={bits}");
+        }
+    }
+
+    #[test]
+    fn contestia_charset() {
+        assert_eq!(char_code(b'a', true), char_code(b'A', true));
+        assert_eq!(char_code(b' ', true), 59);
+        assert_eq!(char_code(b'\n', true), 0);
+        assert_eq!(char_code(b'~', true), b'?' - 32);
+        assert_eq!(char_code(b'0', true), b'0' - 32);
+    }
+
+    #[test]
+    fn contestia_audio_loopback() {
+        for (tones, bw) in [(16usize, 500usize), (8, 250), (32, 1000), (4, 125)] {
+            let cfg = Config { tones, bandwidth: bw, contestia: true };
+            let out = loopback(cfg, 1500.0, 1500.0, 0.0, 2222, "CQ CQ DE W1AW K");
+            assert!(out.contains("CQ CQ DE W1AW K"), "{tones}/{bw}: got {out:?}");
+        }
+    }
+
+    #[test]
+    fn contestia_with_offset_and_noise() {
+        let out = loopback(Config::contestia_default(), 1500.0, 1520.0, 0.4, 4000, "TEST DE K1ABC");
+        assert!(out.contains("TEST DE K1ABC"), "got {out:?}");
     }
 
     fn lcg(seed: &mut u32) -> f32 {
@@ -876,7 +987,7 @@ mod tests {
     #[test]
     fn audio_loopback_other_modes() {
         for (tones, bw, hz) in [(16usize, 500usize, 1500.0f32), (8, 250, 1200.0), (4, 125, 1000.0), (64, 2000, 1500.0)] {
-            let cfg = Config { tones, bandwidth: bw };
+            let cfg = Config { tones, bandwidth: bw, contestia: false };
             let msg = "TEST DE K1ABC";
             let out = loopback(cfg, hz, hz, 0.0, 1111, msg);
             assert!(out.contains(msg), "{tones}/{bw}: got {out:?}");
