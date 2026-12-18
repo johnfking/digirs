@@ -107,6 +107,8 @@ struct Settings {
     rig: RigCfg,
     #[serde(default)]
     olivia: olivia::Config,
+    #[serde(default)]
+    rtty: rtty::Config,
 }
 
 impl Default for Settings {
@@ -123,6 +125,7 @@ impl Default for Settings {
             tx_level: 0.3,
             rig: RigCfg::default(),
             olivia: olivia::Config::default(),
+            rtty: rtty::Config::default(),
             afc: true,
             floor_db: -95.0,
             ceil_db: -35.0,
@@ -248,7 +251,7 @@ impl App {
             ptt_on: false,
             test_ptt: false,
             notice: None,
-            rtty: rtty::Demodulator::new(s.freq),
+            rtty: rtty::Demodulator::new(s.rtty, s.freq),
             olivia: olivia::Demodulator::new(s.olivia, s.freq),
             rf_edit: None,
             tune_edit: None,
@@ -317,7 +320,7 @@ impl App {
         }
         let mut audio = match self.s.mode {
             Mode::Psk31 => psk31::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Rtty => rtty::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Rtty => rtty::Modulator::new(self.s.rtty, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
         };
         if self.s.rig.method != Method::None {
@@ -993,7 +996,7 @@ impl App {
                 painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
             }
             Mode::Rtty => {
-                for off in [-rtty::SHIFT / 2.0, rtty::SHIFT / 2.0] {
+                for off in [-self.s.rtty.shift / 2.0, self.s.rtty.shift / 2.0] {
                     let x = hz_to_x(f + off);
                     painter.line_segment([egui::pos2(x, img_rect.min.y), egui::pos2(x, img_rect.max.y)], Stroke::new(1.0_f32, col));
                 }

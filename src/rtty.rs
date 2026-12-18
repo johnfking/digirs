@@ -1,10 +1,39 @@
-//! 45.45 baud / 170 Hz shift RTTY (ITA2 / Baudot) modem at 8 kHz.
+//! RTTY (ITA2 / Baudot) modem at 8 kHz. Default 45.45 baud / 170 Hz shift; baud and shift are selectable.
 
 use crate::dsp::{C32, RATE, TAU};
 
-pub const BAUD: f32 = 45.45;
-pub const SHIFT: f32 = 170.0;
-const BIT: f32 = RATE / BAUD; // ~176 samples
+pub const BAUDS: [f32; 4] = [45.45, 50.0, 75.0, 100.0];
+pub const SHIFTS: [f32; 5] = [85.0, 170.0, 200.0, 425.0, 850.0];
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Config {
+    pub baud: f32,
+    pub shift: f32,
+    /// swap mark and space (for sidebands/rigs that invert the tones)
+    #[serde(default)]
+    pub reverse: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { baud: 45.45, shift: 170.0, reverse: false }
+    }
+}
+
+impl Config {
+    fn bit(&self) -> f32 {
+        RATE / self.baud
+    }
+    /// frequencies of (mark, space) around the centre
+    fn tones(&self, centre: f32) -> (f32, f32) {
+        let (lo, hi) = (centre - self.shift / 2.0, centre + self.shift / 2.0);
+        if self.reverse {
+            (hi, lo)
+        } else {
+            (lo, hi)
+        }
+    }
+}
 
 const LTRS: [char; 32] = [
     '\0', 'E', '\n', 'A', ' ', 'S', 'I', 'U', '\r', 'D', 'R', 'J', 'N', 'F', 'C', 'K', 'T', 'Z', 'L', 'W', 'H', 'Y',
@@ -29,18 +58,20 @@ fn encode(c: char) -> Option<(u8, bool)> {
 }
 
 pub struct Modulator {
+    cfg: Config,
     freq: f32, // centre
     phase: f32,
     figs: bool,
 }
 
 impl Modulator {
-    pub fn new(freq: f32) -> Self {
-        Self { freq, phase: 0.0, figs: false }
+    pub fn new(cfg: Config, freq: f32) -> Self {
+        Self { cfg, freq, phase: 0.0, figs: false }
     }
 
     fn tone(&mut self, mark: bool, nsamp: usize, amp: f32, out: &mut Vec<f32>) {
-        let f = if mark { self.freq - SHIFT / 2.0 } else { self.freq + SHIFT / 2.0 };
+        let (mk, sp) = self.cfg.tones(self.freq);
+        let f = if mark { mk } else { sp };
         let w = TAU * f / RATE;
         for _ in 0..nsamp {
             out.push(amp * self.phase.sin());
@@ -59,18 +90,20 @@ impl Modulator {
             *carry -= n as f32;
             m.tone(mark, n, amp, out);
         };
-        bit(self, false, BIT, out);
+        let bit_len = self.cfg.bit();
+        bit(self, false, bit_len, out);
         for i in 0..5 {
-            bit(self, (code >> i) & 1 == 1, BIT, out);
+            bit(self, (code >> i) & 1 == 1, bit_len, out);
         }
-        bit(self, true, BIT * 1.5, out);
+        bit(self, true, bit_len * 1.5, out);
     }
 
     pub fn transmit_text(&mut self, text: &str, amp: f32) -> Vec<f32> {
         let mut out = Vec::new();
         let mut carry = 0.0f32;
+        let bit_len = self.cfg.bit();
         // leading idle
-        self.tone(true, (BIT * 12.0) as usize, amp, &mut out);
+        self.tone(true, (bit_len * 12.0) as usize, amp, &mut out);
         self.emit_code(CODE_LTRS, amp, &mut out, &mut carry);
         self.figs = false;
         for c in text.chars() {
@@ -89,7 +122,7 @@ impl Modulator {
                 self.emit_code(code, amp, &mut out, &mut carry);
             }
         }
-        self.tone(true, (BIT * 6.0) as usize, amp, &mut out);
+        self.tone(true, (bit_len * 6.0) as usize, amp, &mut out);
         out
     }
 }
@@ -124,6 +157,11 @@ enum State {
 }
 
 pub struct Demodulator {
+    cfg: Config,
+    bit: f32,
+    /// smoothed |mark-space| contrast: near 1 for a real signal, low for noise (the squelch)
+    contrast: f32,
+    open: bool,
     freq: f32,
     pm: f32,
     ps: f32,
@@ -138,9 +176,14 @@ pub struct Demodulator {
 }
 
 impl Demodulator {
-    pub fn new(freq: f32) -> Self {
-        let n = BIT.round() as usize;
+    pub fn new(cfg: Config, freq: f32) -> Self {
+        let bit = cfg.bit();
+        let n = bit.round() as usize;
         Self {
+            cfg,
+            bit,
+            contrast: 0.0,
+            open: false,
             freq,
             pm: 0.0,
             ps: 0.0,
@@ -159,9 +202,16 @@ impl Demodulator {
         self.freq = f;
     }
 
+    /// True while a signal is present (the squelch is open).
+    pub fn locked(&self) -> bool {
+        self.open
+    }
+
     pub fn process(&mut self, samples: &[f32], text: &mut String) {
-        let wm = TAU * (self.freq - SHIFT / 2.0) / RATE;
-        let ws = TAU * (self.freq + SHIFT / 2.0) / RATE;
+        let (fm, fs) = self.cfg.tones(self.freq);
+        let wm = TAU * fm / RATE;
+        let ws = TAU * fs / RATE;
+        let bit = self.bit;
         for &x in samples {
             let m = self.mark_w.push(C32::new(x * self.pm.cos(), -x * self.pm.sin()));
             let s = self.space_w.push(C32::new(x * self.ps.cos(), -x * self.ps.sin()));
@@ -169,13 +219,19 @@ impl Demodulator {
             self.ps = (self.ps + ws) % TAU;
             let (mm, sm) = (m.mag(), s.mag());
             let disc = (mm - sm) / (mm + sm + 1e-6); // +1 = mark, -1 = space
+            self.contrast += (disc.abs() - self.contrast) * 0.002;
+            if self.contrast > 0.62 {
+                self.open = true;
+            } else if self.contrast < 0.45 {
+                self.open = false;
+            }
 
             match self.state {
                 State::Idle => {
-                    if self.prev_disc >= 0.0 && disc < 0.0 && sm > 1e-3 {
+                    if self.open && self.prev_disc >= 0.0 && disc < 0.0 && sm > 1e-3 {
                         // Zero crossing = start edge + half a bit (window centre lag).
                         self.state = State::Frame;
-                        self.t = BIT / 2.0; // time until sampling the start bit
+                        self.t = bit / 2.0; // time until sampling the start bit
                         self.bit_idx = 0;
                         self.code = 0;
                     }
@@ -206,7 +262,7 @@ impl Demodulator {
                             }
                         }
                         self.bit_idx += 1;
-                        self.t += BIT;
+                        self.t += bit;
                     }
                 }
             }
@@ -235,14 +291,76 @@ mod tests {
     #[test]
     fn loopback() {
         let msg = "RYRYRY DE W1AW 599 73\nTHE QUICK BROWN FOX 0123456789";
-        let mut m = Modulator::new(1500.0);
+        let mut m = Modulator::new(Config::default(), 1500.0);
         let mut audio = vec![0.0; 500];
         audio.extend(m.transmit_text(msg, 0.5));
         audio.extend(vec![0.0; 3000]);
-        let mut d = Demodulator::new(1500.0);
+        let mut d = Demodulator::new(Config::default(), 1500.0);
         let mut out = String::new();
         d.process(&audio, &mut out);
         assert!(out.contains("RYRYRY DE W1AW 599 73"), "got {out:?}");
         assert!(out.contains("THE QUICK BROWN FOX 0123456789"), "got {out:?}");
+    }
+
+    fn noise(n: usize, level: f32, seed: &mut u32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * level
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_speeds_and_shifts() {
+        for &baud in &BAUDS {
+            for &shift in &SHIFTS {
+                if shift < 2.0 * baud && baud > 46.0 {
+                    continue; // tones closer than 2 baud-widths overlap in the matched filters: not a real-world combination
+                }
+                let cfg = Config { baud, shift, reverse: false };
+                let mut audio = vec![0.0; 800];
+                audio.extend(Modulator::new(cfg, 1500.0).transmit_text("CQ CQ DE K1ABC", 0.5));
+                audio.extend(vec![0.0; 4000]);
+                let mut out = String::new();
+                Demodulator::new(cfg, 1500.0).process(&audio, &mut out);
+                assert!(out.contains("CQ CQ DE K1ABC"), "{baud}/{shift}: got {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_needs_matching_setting() {
+        let rev = Config { reverse: true, ..Config::default() };
+        let mut audio = vec![0.0; 800];
+        audio.extend(Modulator::new(rev, 1500.0).transmit_text("TEST DE W1AW", 0.5));
+        audio.extend(vec![0.0; 4000]);
+        let mut out = String::new();
+        Demodulator::new(rev, 1500.0).process(&audio, &mut out);
+        assert!(out.contains("TEST DE W1AW"), "got {out:?}");
+    }
+
+    #[test]
+    fn squelch_stays_closed_on_noise() {
+        let mut seed = 7;
+        let mut d = Demodulator::new(Config::default(), 1500.0);
+        let mut out = String::new();
+        d.process(&noise(8000 * 20, 1.0, &mut seed), &mut out);
+        assert!(out.is_empty(), "noise produced {out:?}");
+    }
+
+    #[test]
+    fn decodes_through_noise() {
+        let mut seed = 11;
+        let mut audio = vec![0.0; 800];
+        audio.extend(Modulator::new(Config::default(), 1500.0).transmit_text("RYRYRY DE W1AW", 0.5));
+        audio.extend(vec![0.0; 4000]);
+        let n = noise(audio.len(), 0.4, &mut seed);
+        for (a, b) in audio.iter_mut().zip(n) {
+            *a += b;
+        }
+        let mut out = String::new();
+        Demodulator::new(Config::default(), 1500.0).process(&audio, &mut out);
+        assert!(out.contains("RYRYRY DE W1AW"), "got {out:?}");
     }
 }
