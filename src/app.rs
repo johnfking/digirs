@@ -1,5 +1,6 @@
 use crate::audio::{self, Audio};
 use crate::cw;
+use crate::mfsk;
 use crate::olivia;
 use crate::psk31;
 use crate::rig::{self, Method, Rig, RigCfg};
@@ -25,10 +26,11 @@ pub enum Mode {
     Olivia,
     Contestia,
     Cw,
+    Mfsk,
 }
 
 impl Mode {
-    const ALL: [Mode; 5] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw];
+    const ALL: [Mode; 6] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -50,6 +52,7 @@ impl Mode {
             Mode::Olivia => "Olivia",
             Mode::Contestia => "Contestia",
             Mode::Cw => "CW",
+            Mode::Mfsk => "MFSK16",
         }
     }
 }
@@ -105,6 +108,8 @@ impl Mode {
             Mode::Rtty => [3.580, 7.080, 10.140, 14.080, 18.100, 21.080, 24.920, 28.080],
             // CW: the usual QRP calling frequencies
             Mode::Cw => [3.560, 7.030, 10.106, 14.060, 18.096, 21.060, 24.906, 28.060],
+            // MFSK16 activity frequencies (approximate: check the band plan)
+            Mode::Mfsk => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
             // Olivia and Contestia share their activity frequencies
             Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
         }
@@ -168,6 +173,8 @@ struct Settings {
     #[serde(default = "default_wpm")]
     cw_wpm: u32,
     #[serde(default)]
+    mfsk: mfsk::Config,
+    #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
     #[serde(default)]
@@ -207,6 +214,7 @@ impl Default for Settings {
             rtty: rtty::Config::default(),
             psk_speed: 1,
             cw_wpm: 20,
+            mfsk: mfsk::Config::default(),
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -280,6 +288,7 @@ pub struct App {
     olivia: olivia::Demodulator,
     contestia: olivia::Demodulator,
     cw: cw::Demodulator,
+    mfsk: mfsk::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -325,6 +334,7 @@ impl App {
                     "olivia" => Mode::Olivia,
                     "contestia" => Mode::Contestia,
                     "cw" => Mode::Cw,
+                    "mfsk" => Mode::Mfsk,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -355,6 +365,7 @@ impl App {
             olivia: olivia::Demodulator::new(s.olivia, s.freq),
             contestia: olivia::Demodulator::new(s.contestia, s.freq),
             cw: cw::Demodulator::new(s.cw_wpm, s.freq),
+            mfsk: mfsk::Demodulator::new(s.mfsk, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -378,6 +389,7 @@ impl App {
         match m {
             Mode::Psk31 => psk31::name(self.s.psk_speed),
             Mode::Rtty => format!("RTTY {}", self.s.rtty.baud as u32),
+            Mode::Mfsk => self.s.mfsk.spec().name.to_string(),
             _ => m.label().to_string(),
         }
     }
@@ -458,6 +470,34 @@ impl App {
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
             }
+            Mode::Mfsk => {
+                let cur = self.s.mfsk;
+                let mut cfg = cur;
+                egui::ComboBox::from_id_source((scope, "mfsk_variant"))
+                    .selected_text(mfsk::SPECS[cfg.index].name)
+                    .show_ui(ui, |ui| {
+                        for (i, sp) in mfsk::SPECS.iter().enumerate() {
+                            ui.selectable_value(&mut cfg.index, i, sp.name);
+                        }
+                    });
+                if cfg != cur {
+                    self.s.mfsk = cfg;
+                    self.mfsk = mfsk::Demodulator::new(cfg, self.s.freq);
+                }
+                let c = self.s.mfsk;
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {} tones, {:.1} Hz apart, {:.0} Hz wide, ~{:.1} chars/s. Both stations must use the same variant, tuned to within a few Hz.",
+                        c.spec().name,
+                        c.spec().numtones,
+                        c.tone_spacing(),
+                        c.bandwidth(),
+                        c.chars_per_second()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
             Mode::Olivia | Mode::Contestia => {
                 let contestia = m == Mode::Contestia;
                 let cur = if contestia { self.s.contestia } else { self.s.olivia };
@@ -512,6 +552,7 @@ impl App {
         self.olivia.set_freq(self.s.freq);
         self.contestia.set_freq(self.s.freq);
         self.cw.set_freq(self.s.freq);
+        self.mfsk.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -562,6 +603,7 @@ impl App {
             Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
             Mode::Contestia => olivia::Modulator::new(self.s.contestia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
             Mode::Cw => cw::Modulator::new(self.s.cw_wpm, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
         };
         if self.s.rig.method != Method::None {
             let st = self.rig.as_ref().map(|r| r.status());
@@ -615,6 +657,7 @@ impl App {
                 Mode::Olivia => self.olivia.process(&samples, &mut out),
                 Mode::Contestia => self.contestia.process(&samples, &mut out),
                 Mode::Cw => self.cw.process(&samples, &mut out),
+                Mode::Mfsk => self.mfsk.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -659,6 +702,14 @@ impl eframe::App for App {
                 if self.s.mode == Mode::Cw {
                     let (txt, col) = if self.cw.locked() {
                         (format!("• signal  ~{:.0} wpm", self.cw.wpm_est), Color32::from_rgb(70, 200, 120))
+                    } else {
+                        ("• no signal".to_string(), Color32::GRAY)
+                    };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
+                if self.s.mode == Mode::Mfsk {
+                    let (txt, col) = if self.mfsk.locked() {
+                        (format!("• signal  {:.0}%", self.mfsk.quality() * 100.0), Color32::from_rgb(70, 200, 120))
                     } else {
                         ("• no signal".to_string(), Color32::GRAY)
                     };
@@ -1283,6 +1334,16 @@ impl App {
             }
             Mode::Cw => {
                 let (a, b) = (hz_to_x(f - 50.0), hz_to_x(f + 50.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Mfsk => {
+                let half = self.s.mfsk.bandwidth() / 2.0;
+                let (a, b) = (hz_to_x(f - half), hz_to_x(f + half));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,

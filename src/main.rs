@@ -4,6 +4,8 @@ mod app;
 mod audio;
 mod cw;
 mod dsp;
+mod mfsk;
+mod mfsk_varicode;
 mod flex;
 mod netaudio;
 mod olivia;

@@ -12,7 +12,7 @@ A from-scratch replacement for Fldigi's core workflow, with first-class FlexRadi
 *Flex controls against the simulated radio in examples/fake_flex.rs (digirs --demo --fake-flex). Not a real radio.*
 
 ## Features
-- **Modes:** BPSK31/63/125/250, RTTY (selectable baud and shift), CW (adaptive speed), Olivia MFSK and Contestia (4-256 tones, 125-2000 Hz), receive and transmit
+- **Modes:** BPSK31/63/125/250, RTTY (selectable baud and shift), CW (adaptive speed), MFSK (4, 8, 16, 31, 32, 64, 128 and the long-interleave 64L/128L), Olivia MFSK and Contestia (4-256 tones, 125-2000 Hz), receive and transmit
 - **Waterfall:** live, click/drag to tune, PSK31 AFC
 - **FlexRadio (SmartSDR API):** LAN discovery, slice frequency/mode/TX-slice control, RF and tune power,
   TUNE, PTT, and audio carried over the network (VITA-49 DAX streams), so no DAX driver or sound card is needed
