@@ -2,6 +2,7 @@ use crate::audio::{self, Audio};
 use crate::cw;
 use crate::dominoex;
 use crate::mfsk;
+use crate::ifkp;
 use crate::navtex;
 use crate::olivia;
 use crate::packet;
@@ -37,10 +38,11 @@ pub enum Mode {
     Packet,
     Throb,
     Navtex,
+    Ifkp,
 }
 
 impl Mode {
-    const ALL: [Mode; 11] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet, Mode::Throb, Mode::Navtex];
+    const ALL: [Mode; 12] = [Mode::Psk31, Mode::Rtty, Mode::Olivia, Mode::Contestia, Mode::Cw, Mode::Mfsk, Mode::Domino, Mode::Thor, Mode::Packet, Mode::Throb, Mode::Navtex, Mode::Ifkp];
 
     fn index(self) -> usize {
         Mode::ALL.iter().position(|m| *m == self).unwrap_or(0)
@@ -69,6 +71,7 @@ impl Mode {
             Mode::Packet => "Packet 1200",
             Mode::Throb => "Throb 2",
             Mode::Navtex => "NAVTEX / SITOR-B",
+            Mode::Ifkp => "IFKP",
         }
     }
 }
@@ -136,6 +139,8 @@ impl Mode {
             Mode::Throb => [3.5805, 7.0385, 10.1405, 14.0805, 18.1005, 21.0805, 24.9205, 28.0805],
             // NAVTEX is on 518 / 490 / 4209.5 kHz (4209.5 is the only one in the HF bands this list covers: none), so jump to
             // the nearest ham-band SITOR-B activity instead
+            // IFKP calling frequencies (approximate: check the band plan)
+            Mode::Ifkp => [3.5825, 7.0425, 10.1425, 14.0825, 18.1025, 21.0825, 24.9225, 28.0825],
             Mode::Navtex => [3.590, 7.043, 10.140, 14.075, 18.103, 21.075, 24.925, 28.075],
             // Olivia and Contestia share their activity frequencies
             Mode::Olivia | Mode::Contestia => [3.583, 7.072, 10.138, 14.072, 18.102, 21.072, 24.922, 28.072],
@@ -337,6 +342,7 @@ pub struct App {
     packet: packet::Demodulator,
     throb: throb::Demodulator,
     navtex: navtex::Demodulator,
+    ifkp: ifkp::Demodulator,
     settings_open: bool,
     settings_tab: usize,
     rf_edit: Held,
@@ -388,6 +394,7 @@ impl App {
                     "packet" => Mode::Packet,
                     "throb" => Mode::Throb,
                     "navtex" | "sitor" => Mode::Navtex,
+                    "ifkp" => Mode::Ifkp,
                     _ => Mode::Psk31,
                 };
                 s.freq = s.freq_for(s.mode);
@@ -424,6 +431,7 @@ impl App {
             packet: packet::Demodulator::new(s.packet, s.freq),
             throb: throb::Demodulator::new(s.throb, s.freq),
             navtex: navtex::Demodulator::new(s.freq),
+            ifkp: ifkp::Demodulator::new(s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
             settings_tab: 0,
             rf_edit: None,
@@ -454,6 +462,7 @@ impl App {
             Mode::Packet => self.s.packet.name().to_string(),
             Mode::Throb => self.s.throb.spec().name.to_string(),
             Mode::Navtex => "NAVTEX / SITOR-B".to_string(),
+            Mode::Ifkp => "IFKP".to_string(),
             _ => m.label().to_string(),
         }
     }
@@ -538,6 +547,17 @@ impl App {
                     self.s.cw_wpm = w;
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
+            }
+            Mode::Ifkp => {
+                ui.label(
+                    RichText::new(format!(
+                        "33 tones, {:.1} baud, {:.0} Hz wide. Text only (no pictures). Sent text starts with a short idle lead-in.",
+                        ifkp::baud(),
+                        ifkp::bandwidth()
+                    ))
+                    .small()
+                    .weak(),
+                );
             }
             Mode::Navtex => {
                 ui.label(
@@ -738,6 +758,7 @@ impl App {
         self.packet.set_freq(self.s.freq);
         self.throb.set_freq(self.s.freq);
         self.navtex.set_freq(self.s.freq);
+        self.ifkp.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -792,6 +813,7 @@ impl App {
             Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Domino => dominoex::Modulator::new(self.s.domino, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Thor => thor::Modulator::new(self.s.thor, self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Ifkp => ifkp::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Navtex => navtex::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Throb => throb::Modulator::new(self.s.throb, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Packet => packet::Modulator::new(self.s.packet, self.s.freq, &self.s.my_call).transmit_text(&text, self.s.tx_level),
@@ -854,6 +876,7 @@ impl App {
                 Mode::Packet => self.packet.process(&samples, &mut out),
                 Mode::Throb => self.throb.process(&samples, &mut out),
                 Mode::Navtex => self.navtex.process(&samples, &mut out),
+                Mode::Ifkp => self.ifkp.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -909,6 +932,10 @@ impl eframe::App for App {
                     } else {
                         ("• no signal".to_string(), Color32::GRAY)
                     };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
+                if self.s.mode == Mode::Ifkp {
+                    let (txt, col) = if self.ifkp.locked() { ("• signal".to_string(), Color32::from_rgb(70, 200, 120)) } else { ("• no signal".to_string(), Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
                 }
                 if self.s.mode == Mode::Navtex {
@@ -1558,6 +1585,16 @@ impl App {
             }
             Mode::Cw => {
                 let (a, b) = (hz_to_x(f - 50.0), hz_to_x(f + 50.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Ifkp => {
+                let half = ifkp::bandwidth() / 2.0;
+                let (a, b) = (hz_to_x(f - half), hz_to_x(f + half));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,

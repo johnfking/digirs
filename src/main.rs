@@ -8,6 +8,7 @@ mod dominoex;
 mod dsp;
 mod fec;
 mod ifk;
+mod ifkp;
 mod mfsk;
 mod mfsk_varicode;
 mod flex;

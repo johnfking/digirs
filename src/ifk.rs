@@ -8,6 +8,7 @@ use crate::dsp::RATE;
 pub const NUMTONES: usize = 18;
 
 pub struct Front {
+    ntones: usize,
     n: usize,
     spaced: usize,
     basetone: usize,
@@ -39,14 +40,19 @@ pub struct Tick<'a> {
 impl Front {
     /// `symlen` samples per symbol; tones are `spaced` FFT bins apart.
     pub fn new(symlen: usize, spaced: usize) -> Self {
+        Self::with_tones(symlen, spaced, NUMTONES)
+    }
+
+    pub fn with_tones(symlen: usize, spaced: usize, ntones: usize) -> Self {
         let basetone = ((1000.0 * symlen as f32 / RATE).round() as usize).max(2);
-        let twiddle = (0..NUMTONES)
+        let twiddle = (0..ntones)
             .map(|k| {
                 let a = std::f64::consts::TAU * (basetone + k * spaced) as f64 / symlen as f64;
                 (a.cos(), a.sin())
             })
             .collect();
         Self {
+            ntones,
             n: symlen,
             spaced,
             basetone,
@@ -54,7 +60,7 @@ impl Front {
             ring: vec![(0.0, 0.0); symlen],
             ring_pos: 0,
             twiddle,
-            bins: vec![(0.0, 0.0); NUMTONES],
+            bins: vec![(0.0, 0.0); ntones],
             sync_avg: vec![0.0; symlen],
             best: 0,
             pos: 0,
@@ -140,7 +146,7 @@ impl Front {
     fn symbol(&mut self, sink: &mut impl FnMut(Tick)) {
         let mags: Vec<f64> = self.bins.iter().map(|b| (b.0 * b.0 + b.1 * b.1).sqrt()).collect();
         let sum: f64 = mags.iter().sum::<f64>().max(1e-12);
-        let avg = sum / NUMTONES as f64;
+        let avg = sum / self.ntones as f64;
         let (mut tone, mut mx) = (0usize, 0.0f64);
         for (i, &m) in mags.iter().enumerate() {
             if m > mx {
@@ -148,7 +154,7 @@ impl Front {
                 tone = i;
             }
         }
-        let q = (((mx / avg) - 1.0) / (NUMTONES as f64 - 1.0)) as f32;
+        let q = (((mx / avg) - 1.0) / (self.ntones as f64 - 1.0)) as f32;
         self.quality += 0.15 * (q - self.quality);
         let mut new_lock = false;
         if !self.locked && self.quality > 0.3 {
