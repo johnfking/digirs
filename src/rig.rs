@@ -301,6 +301,17 @@ mod tests {
     }
 }
 
+/// Diagnostic log of UI-issued Flex commands, their replies and `transmit` status lines
+/// (`%TEMP%/digirs-flex.log`), to debug radio behaviour.
+fn flog(msg: &str) {
+    use std::io::Write as _;
+    let path = std::env::temp_dir().join("digirs-flex.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let _ = writeln!(f, "{t} {msg}");
+    }
+}
+
 fn set_err(st: &Arc<Mutex<Status>>, e: impl Into<String>) {
     st.lock().unwrap().error = Some(e.into());
 }
@@ -381,6 +392,7 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
     let mut streams_requested = false;
     // SmartSDR 4.x does not push RF_frequency after `slice tune`, so re-subscribing is how we learn the
     // new frequency: shortly after any slice command, and every couple of seconds to follow the radio's own knob.
+    let mut logged: HashMap<u32, String> = HashMap::new();
     let mut last_resub = std::time::Instant::now();
     let mut resub_at: Option<std::time::Instant> = None;
     'outer: loop {
@@ -413,8 +425,12 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
                     if c.starts_with("slice ") || c.starts_with("transmit ") {
                         resub_at = Some(std::time::Instant::now() + Duration::from_millis(200));
                     }
-                    if let Err(e) = send(&mut w, &c) {
-                        set_err(&st, format!("Flex: {e}"));
+                    match send(&mut w, &c) {
+                        Ok(n) => {
+                            flog(&format!("SEND C{n} {c}"));
+                            logged.insert(n, c.clone());
+                        }
+                        Err(e) => set_err(&st, format!("Flex: {e}")),
                     }
                 }
                 Ok(Cmd::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -469,6 +485,9 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
                 if let Some(v) = line.strip_prefix('V') {
                     state.version = v.to_string();
                 } else if let Some((rseq, code, msg)) = flex::parse_reply(&line) {
+                    if let Some(c) = logged.remove(&rseq) {
+                        flog(&format!("REPLY R{rseq} code=0x{code:X} msg={msg:?} (to {c})"));
+                    }
                     let tag = pending.remove(&rseq);
                     let stream_id = u32::from_str_radix(msg.trim().trim_start_matches("0x"), 16).unwrap_or(0);
                     match (tag, code) {
@@ -496,6 +515,9 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
                         (None, c) => set_err(&st, format!("Flex rejected a command (0x{c:X}) {msg}")),
                     }
                 } else {
+                    if line.contains("|transmit ") && (line.contains("rfpower=") || line.contains("tunepower=")) {
+                        flog(&format!("STATUS {}", line.split_whitespace().filter(|w| w.contains("power") || w.starts_with('S')).collect::<Vec<_>>().join(" ")));
+                    }
                     flex::apply_status(&mut state, &line);
                 }
                 let mut s = st.lock().unwrap();
