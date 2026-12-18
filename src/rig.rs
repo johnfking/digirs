@@ -290,8 +290,6 @@ mod tests {
         let st = wait(&rig, |s| s.freq_hz == Some(14_070_000));
         assert_eq!(st.freq_hz, Some(14_070_000), "tuned frequency never reached the UI state");
         rig.flex("transmit set rfpower=40");
-        let st = wait(&rig, |s| s.flex.as_ref().map(|f| f.rfpower == Some(40)).unwrap_or(false));
-        assert_eq!(st.flex.unwrap().rfpower, Some(40), "commanded power must show immediately");
         let cmds: Vec<String> = std::iter::from_fn(|| got_rx.recv_timeout(Duration::from_millis(800)).ok()).collect();
         let body: Vec<&str> = cmds.iter().map(|c| c.split_once('|').unwrap().1).collect();
         assert!(body.contains(&"sub slice all"), "{body:?}");
@@ -414,12 +412,8 @@ fn run_flex(cfg: RigCfg, rx: std::sync::mpsc::Receiver<Cmd>, st: Arc<Mutex<Statu
                     }
                 }
                 Ok(Cmd::Flex(c)) => {
-                    // show a commanded value at once; the radio only confirms it on the next re-subscribe
-                    if let Some(v) = c.strip_prefix("transmit set rfpower=").and_then(|v| v.trim().parse().ok()) {
-                        state.rfpower = Some(v);
-                    } else if let Some(v) = c.strip_prefix("transmit set tunepower=").and_then(|v| v.trim().parse().ok()) {
-                        state.tunepower = Some(v);
-                    } else if let Some(v) = c.strip_prefix("transmit set dax=") {
+                    // the radio echoes DAX changes but never reports power back (the UI holds what the user set)
+                    if let Some(v) = c.strip_prefix("transmit set dax=") {
                         state.dax_tx = Some(v.trim() == "1");
                     }
                     if c.starts_with("slice ") || c.starts_with("transmit ") {

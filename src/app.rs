@@ -34,30 +34,29 @@ impl Mode {
     }
 }
 
-/// A value the user set that the radio has not confirmed yet: (value, when it was last changed, last send).
-type Held = Option<(f32, std::time::Instant, std::time::Instant)>;
+/// A power value the user set here: (value, what the radio was reporting when it was set).
+type Held = Option<(f32, Option<u32>)>;
 
-/// A 0-100 slider for a radio setting. It keeps its own value while dragged and for 2 s afterwards, because
-/// the radio's confirmation arrives a moment later (re-seeding from it every frame made the slider snap back).
-/// Returns a `transmit set` command to send once, on release (never while dragging, so power never sweeps through
-/// intermediate values on a live transmitter).
+/// A 0-100 slider for a radio setting. SmartSDR 4.x does not report live power back to other clients (its
+/// `transmit rfpower` status stays at an old value), so the slider keeps what the user set and only gives it
+/// up if the radio reports a different value than it did at the time.
+/// Returns a `transmit set` command to send once, on release (never while dragging, so power never sweeps
+/// through intermediate values on a live transmitter).
 fn held_slider(ui: &mut egui::Ui, held: &mut Held, radio: Option<u32>, label: &str, key: &str) -> Option<String> {
-    let now = std::time::Instant::now();
-    if matches!(held, Some((_, t, _)) if now.duration_since(*t) > Duration::from_secs(2)) {
-        *held = None;
+    if matches!(*held, Some((_, base)) if base != radio) {
+        *held = None; // the radio reported something new: believe it
     }
     let mut v = held.map(|h| h.0).unwrap_or(radio.unwrap_or(0) as f32);
     let r = ui.add(egui::Slider::new(&mut v, 0.0..=100.0).integer().text(label));
     let mut cmd = None;
     if r.changed() {
-        *held = Some((v, now, now));
+        *held = Some((v, radio));
         if !r.dragged() {
             cmd = Some(format!("transmit set {key}={}", v as u32)); // keyboard step
         }
     }
     if r.drag_stopped() {
-        if let Some((hv, _, _)) = *held {
-            *held = Some((hv, now, now));
+        if let Some((hv, _)) = *held {
             cmd = Some(format!("transmit set {key}={}", hv as u32));
         }
     }
