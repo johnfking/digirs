@@ -25,6 +25,16 @@ pub enum Mode {
 }
 
 impl Mode {
+    const ALL: [Mode; 3] = [Mode::Psk31, Mode::Rtty, Mode::Olivia];
+
+    fn index(self) -> usize {
+        match self {
+            Mode::Psk31 => 0,
+            Mode::Rtty => 1,
+            Mode::Olivia => 2,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Mode::Psk31 => "BPSK31",
@@ -88,6 +98,28 @@ impl Mode {
     }
 }
 
+/// Which cards of the right-hand panel are shown.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+struct Sections {
+    radio: bool,
+    flex: bool,
+    mode: bool,
+    station: bool,
+    audio: bool,
+    receive: bool,
+    macros: bool,
+}
+
+impl Default for Sections {
+    fn default() -> Self {
+        Sections { radio: true, flex: true, mode: true, station: true, audio: true, receive: true, macros: true }
+    }
+}
+
+fn default_mode_freqs() -> [f32; 3] {
+    [1000.0, 1500.0, 1500.0]
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Settings {
     mode: Mode,
@@ -109,6 +141,11 @@ struct Settings {
     olivia: olivia::Config,
     #[serde(default)]
     rtty: rtty::Config,
+    #[serde(default)]
+    sections: Sections,
+    /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
+    #[serde(default = "default_mode_freqs")]
+    mode_freqs: [f32; 3],
 }
 
 impl Default for Settings {
@@ -126,6 +163,8 @@ impl Default for Settings {
             rig: RigCfg::default(),
             olivia: olivia::Config::default(),
             rtty: rtty::Config::default(),
+            sections: Sections::default(),
+            mode_freqs: default_mode_freqs(),
             afc: true,
             floor_db: -95.0,
             ceil_db: -35.0,
@@ -194,6 +233,8 @@ pub struct App {
     psk: psk31::Demodulator,
     rtty: rtty::Demodulator,
     olivia: olivia::Demodulator,
+    settings_open: bool,
+    settings_tab: usize,
     rf_edit: Held,
     tune_edit: Held,
     log: Vec<(Kind, String)>,
@@ -229,6 +270,16 @@ impl App {
             }
             s.floor_db = -105.0;
             s.ceil_db = -35.0;
+            // screenshot helpers: `--mode rtty|olivia`, `--settings-window`
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(m) = args.iter().position(|a| a == "--mode").and_then(|i| args.get(i + 1)) {
+                s.mode = match m.as_str() {
+                    "rtty" => Mode::Rtty,
+                    "olivia" => Mode::Olivia,
+                    _ => Mode::Psk31,
+                };
+                s.freq = s.mode_freqs[s.mode.index()];
+            }
         }
         let mut audio = Audio::new();
         audio.open_input(&s.input);
@@ -253,6 +304,8 @@ impl App {
             notice: None,
             rtty: rtty::Demodulator::new(s.rtty, s.freq),
             olivia: olivia::Demodulator::new(s.olivia, s.freq),
+            settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
+            settings_tab: 0,
             rf_edit: None,
             tune_edit: None,
             psk,
@@ -269,8 +322,99 @@ impl App {
         }
     }
 
+    fn select_mode(&mut self, m: Mode) {
+        if m != self.s.mode {
+            self.s.mode_freqs[self.s.mode.index()] = self.s.freq;
+            self.s.mode = m;
+            let f = self.s.mode_freqs[m.index()];
+            self.set_freq(f);
+        }
+    }
+
+    /// Controls for one mode's settings. Used both by the side-panel Mode card (current mode) and by the
+    /// settings window (any mode). `scope` keeps widget ids apart when both are on screen.
+    fn mode_controls(&mut self, ui: &mut egui::Ui, m: Mode, scope: &str, with_freq: bool) {
+        if with_freq {
+            let mut f = if m == self.s.mode { self.s.freq } else { self.s.mode_freqs[m.index()] };
+            if ui.add(egui::Slider::new(&mut f, 200.0..=2800.0).text("Audio Hz")).changed() {
+                if m == self.s.mode {
+                    self.set_freq(f);
+                } else {
+                    self.s.mode_freqs[m.index()] = f.round();
+                }
+            }
+        }
+        match m {
+            Mode::Psk31 => {
+                if ui.checkbox(&mut self.s.afc, "AFC (follows drifting signals)").changed() {
+                    self.psk.set_afc(self.s.afc);
+                }
+                ui.label(RichText::new("BPSK31: 31.25 baud, one carrier").small().weak());
+            }
+            Mode::Rtty => {
+                let cur = self.s.rtty;
+                let mut cfg = cur;
+                egui::ComboBox::from_id_source((scope, "rtty_baud"))
+                    .selected_text(format!("{} baud", cfg.baud))
+                    .show_ui(ui, |ui| {
+                        for b in rtty::BAUDS {
+                            ui.selectable_value(&mut cfg.baud, b, format!("{b}"));
+                        }
+                    });
+                egui::ComboBox::from_id_source((scope, "rtty_shift"))
+                    .selected_text(format!("{} Hz shift", cfg.shift))
+                    .show_ui(ui, |ui| {
+                        for sh in rtty::SHIFTS {
+                            ui.selectable_value(&mut cfg.shift, sh, format!("{sh}"));
+                        }
+                    });
+                ui.checkbox(&mut cfg.reverse, "Reverse (swap mark/space)");
+                if cfg != cur {
+                    self.s.rtty = cfg;
+                    self.rtty = rtty::Demodulator::new(cfg, self.s.freq);
+                }
+                ui.label(RichText::new("Amateur RTTY is normally 45.45 baud / 170 Hz.").small().weak());
+            }
+            Mode::Olivia => {
+                let cur = self.s.olivia;
+                let mut cfg = cur;
+                egui::ComboBox::from_id_source((scope, "olivia_tones"))
+                    .selected_text(format!("{} tones", cfg.tones))
+                    .show_ui(ui, |ui| {
+                        for t in [4usize, 8, 16, 32, 64, 128, 256] {
+                            ui.selectable_value(&mut cfg.tones, t, t.to_string());
+                        }
+                    });
+                egui::ComboBox::from_id_source((scope, "olivia_bw"))
+                    .selected_text(format!("{} Hz bandwidth", cfg.bandwidth))
+                    .show_ui(ui, |ui| {
+                        for b in [125usize, 250, 500, 1000, 2000] {
+                            ui.selectable_value(&mut cfg.bandwidth, b, b.to_string());
+                        }
+                    });
+                if cfg != cur {
+                    self.s.olivia = cfg.normalized();
+                    self.olivia = olivia::Demodulator::new(self.s.olivia, self.s.freq);
+                }
+                let c = self.s.olivia;
+                ui.label(
+                    RichText::new(format!(
+                        "Olivia {}/{}: {:.1} baud, ~{:.1} chars/s. Both stations must use the same tones/bandwidth.",
+                        c.tones,
+                        c.bandwidth,
+                        c.baud(),
+                        c.chars_per_second()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        }
+    }
+
     fn set_freq(&mut self, f: f32) {
         self.s.freq = f.clamp(200.0, MAX_HZ - 200.0).round();
+        self.s.mode_freqs[self.s.mode.index()] = self.s.freq;
         self.psk.set_freq(self.s.freq);
         self.rtty.set_freq(self.s.freq);
         self.olivia.set_freq(self.s.freq);
@@ -402,9 +546,9 @@ impl eframe::App for App {
                 ui.label(RichText::new("DIGI").strong().size(20.0).color(ACCENT));
                 ui.label(RichText::new("RS").size(20.0).color(Color32::GRAY));
                 ui.add_space(18.0);
-                for m in [Mode::Psk31, Mode::Rtty, Mode::Olivia] {
+                for m in Mode::ALL {
                     if ui.selectable_label(self.s.mode == m, RichText::new(m.label()).size(14.0)).clicked() {
-                        self.s.mode = m;
+                        self.select_mode(m);
                     }
                 }
                 ui.add_space(18.0);
@@ -414,6 +558,10 @@ impl eframe::App for App {
                     String::new()
                 };
                 ui.label(RichText::new(format!("{:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                if self.s.mode == Mode::Rtty {
+                    let (txt, col) = if self.rtty.locked() { ("• signal", Color32::from_rgb(70, 200, 120)) } else { ("• no signal", Color32::GRAY) };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
                 if self.s.mode == Mode::Olivia {
                     let (txt, col) = if self.olivia.locked() {
                         (format!("• sync  S/N {:.1}  {:+.0} Hz", self.olivia.snr(), self.olivia.freq_offset_hz()), Color32::from_rgb(70, 200, 120))
@@ -455,12 +603,40 @@ impl eframe::App for App {
             .exact_width(270.0)
             .frame(egui::Frame::none().fill(PANEL).inner_margin(12.0))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut scroll = egui::ScrollArea::vertical();
+                if self.demo.is_some() {
+                    scroll = scroll.vertical_scroll_offset(0.0); // eframe restores a saved scroll position; screenshots want the top
+                }
+                scroll.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.menu_button("Panels", |ui| {
+                            let sec = &mut self.s.sections;
+                            ui.checkbox(&mut sec.mode, "Mode");
+                            ui.checkbox(&mut sec.radio, "Radio (CAT / PTT)");
+                            ui.checkbox(&mut sec.flex, "FlexRadio");
+                            ui.checkbox(&mut sec.receive, "Receive / waterfall");
+                            ui.checkbox(&mut sec.station, "Station");
+                            ui.checkbox(&mut sec.audio, "Audio");
+                            ui.checkbox(&mut sec.macros, "Macros");
+                        });
+                        if ui.button("Mode settings…").clicked() {
+                            self.settings_open = true;
+                            self.settings_tab = self.s.mode.index();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if self.s.sections.mode {
+                        let m = self.s.mode;
+                        card(ui, &format!("{} settings", m.label()), |ui| {
+                            self.mode_controls(ui, m, "card", false);
+                        });
+                    }
                     let rig_status = self.rig.as_ref().map(|r| r.status());
                     let (mut connect, mut disconnect, mut scan) = (false, false, false);
                     let mut find_clicked = false;
                     let mut pick_addr: Option<String> = None;
                     let mut test_toggled = false;
+                    if self.s.sections.radio {
                     card(ui, "Radio (CAT / PTT)", |ui| {
                         egui::ComboBox::from_id_source("ptt_method")
                             .width(ui.available_width() - 8.0)
@@ -562,6 +738,7 @@ impl eframe::App for App {
                             }
                         }
                     });
+                    }
                     if scan {
                         self.rig_ports = rig::list_ports();
                     }
@@ -607,7 +784,7 @@ impl eframe::App for App {
                     // ---- FlexRadio controls
                     let mut cmds: Vec<String> = Vec::new();
                     let mut use_dax = false;
-                    if self.s.rig.method == Method::Flex {
+                    if self.s.rig.method == Method::Flex && self.s.sections.flex {
                         if let Some(fx) = rig_status.as_ref().and_then(|s| s.flex.clone()) {
                             let title = if fx.nickname.is_empty() { "FlexRadio".to_string() } else { format!("FlexRadio · {}", fx.nickname) };
                             card(ui, &title, |ui| {
@@ -751,6 +928,7 @@ impl eframe::App for App {
                         }
                     }
 
+if self.s.sections.station {
                     card(ui, "Station", |ui| {
                         egui::Grid::new("station").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                             for (label, val) in [
@@ -766,6 +944,8 @@ impl eframe::App for App {
                         });
                     });
 
+}
+if self.s.sections.audio {
                     card(ui, "Audio", |ui| {
                         let mut changed_in = false;
                         let mut changed_out = false;
@@ -800,44 +980,12 @@ impl eframe::App for App {
                         ui.label(RichText::new("Keep TX level low: ALC should barely move.").small().weak());
                     });
 
+}
+if self.s.sections.receive {
                     card(ui, "Receive", |ui| {
                         let mut f = self.s.freq;
                         if ui.add(egui::Slider::new(&mut f, 200.0..=2800.0).text("Hz")).changed() {
                             self.set_freq(f);
-                        }
-                        if ui.checkbox(&mut self.s.afc, "AFC (PSK31)").changed() {
-                            self.psk.set_afc(self.s.afc);
-                        }
-                        if self.s.mode == Mode::Olivia {
-                            let cur = self.s.olivia;
-                            let mut cfg = cur;
-                            egui::ComboBox::from_label("Tones")
-                                .selected_text(cfg.tones.to_string())
-                                .show_ui(ui, |ui| {
-                                    for t in [4usize, 8, 16, 32, 64, 128, 256] {
-                                        ui.selectable_value(&mut cfg.tones, t, t.to_string());
-                                    }
-                                });
-                            egui::ComboBox::from_label("Bandwidth Hz")
-                                .selected_text(cfg.bandwidth.to_string())
-                                .show_ui(ui, |ui| {
-                                    for b in [125usize, 250, 500, 1000, 2000] {
-                                        ui.selectable_value(&mut cfg.bandwidth, b, b.to_string());
-                                    }
-                                });
-                            if cfg != cur {
-                                self.s.olivia = cfg.normalized();
-                                self.olivia = olivia::Demodulator::new(self.s.olivia, self.s.freq);
-                            }
-                            let c = self.s.olivia;
-                            ui.label(
-                                RichText::new(format!(
-                                    "Olivia {}/{}: {:.1} baud, ~{:.1} chars/s. Both stations must use the same tones/bandwidth.",
-                                    c.tones, c.bandwidth, c.baud(), c.chars_per_second()
-                                ))
-                                .small()
-                                .weak(),
-                            );
                         }
                         ui.add(egui::Slider::new(&mut self.s.floor_db, -130.0..=-40.0).text("Floor dB"));
                         ui.add(egui::Slider::new(&mut self.s.ceil_db, -80.0..=0.0).text("Ceiling dB"));
@@ -848,6 +996,8 @@ impl eframe::App for App {
                         }
                     });
 
+}
+if self.s.sections.macros {
                     egui::CollapsingHeader::new("Macros").show(ui, |ui| {
                         ui.label(RichText::new("{MYCALL} {CALL} {MYNAME} {MYQTH}").small().weak());
                         for (label, text) in self.s.macros.iter_mut() {
@@ -856,8 +1006,47 @@ impl eframe::App for App {
                             ui.add_space(4.0);
                         }
                     });
+}
                 });
             });
+
+        // ------------------------------------------------------- settings window
+        if self.settings_open {
+            let mut open = true;
+            egui::Window::new("Mode settings").open(&mut open).default_width(380.0).collapsible(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for m in Mode::ALL {
+                        if ui.selectable_label(self.settings_tab == m.index(), m.label()).clicked() {
+                            self.settings_tab = m.index();
+                        }
+                    }
+                    if ui.selectable_label(self.settings_tab == 3, "Panels").clicked() {
+                        self.settings_tab = 3;
+                    }
+                });
+                ui.separator();
+                if self.settings_tab < 3 {
+                    let m = Mode::ALL[self.settings_tab];
+                    ui.label(RichText::new(format!("{} settings, whichever mode is active", m.label())).small().weak());
+                    ui.add_space(4.0);
+                    self.mode_controls(ui, m, "win", true);
+                    if m != self.s.mode && ui.button(format!("Switch to {}", m.label())).clicked() {
+                        self.select_mode(m);
+                    }
+                } else {
+                    ui.label("Choose which cards appear in the right-hand panel.");
+                    let sec = &mut self.s.sections;
+                    ui.checkbox(&mut sec.mode, "Mode");
+                    ui.checkbox(&mut sec.radio, "Radio (CAT / PTT)");
+                    ui.checkbox(&mut sec.flex, "FlexRadio");
+                    ui.checkbox(&mut sec.receive, "Receive / waterfall");
+                    ui.checkbox(&mut sec.station, "Station");
+                    ui.checkbox(&mut sec.audio, "Audio");
+                    ui.checkbox(&mut sec.macros, "Macros");
+                }
+            });
+            self.settings_open = open;
+        }
 
         // ------------------------------------------------------------- TX
         egui::TopBottomPanel::bottom("tx").frame(egui::Frame::none().fill(PANEL).inner_margin(12.0)).show(ctx, |ui| {
