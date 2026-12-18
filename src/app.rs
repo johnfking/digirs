@@ -202,6 +202,9 @@ pub struct App {
     rig_ports: Vec<String>,
     found: Arc<Mutex<Option<Result<Vec<Found>, String>>>>,
     scanning: bool,
+    /// a LAN search was started by the app itself (not the button): connect when it finds the radio
+    auto_pending: bool,
+    auto_scanned: bool,
     ptt_on: bool,
     test_ptt: bool,
     notice: Option<String>,
@@ -240,6 +243,8 @@ impl App {
             rig,
             found: Arc::new(Mutex::new(None)),
             scanning: false,
+            auto_pending: false,
+            auto_scanned: false,
             rig_ports: rig::list_ports(),
             ptt_on: false,
             test_ptt: false,
@@ -559,7 +564,16 @@ impl eframe::App for App {
                         self.rig_ports = rig::list_ports();
                     }
                     if let Some(a) = pick_addr {
+                        // choosing a radio from the list connects to it straight away
                         self.s.rig.addr = a;
+                        self.stop_rig();
+                        self.start_rig();
+                    }
+                    // look for radios by itself once at startup
+                    if self.s.rig.method == Method::Flex && self.rig.is_none() && !self.auto_scanned && !self.scanning && self.demo.is_none() {
+                        self.auto_scanned = true;
+                        self.auto_pending = true;
+                        find_clicked = true;
                     }
                     if find_clicked {
                         self.scanning = true;
@@ -571,6 +585,21 @@ impl eframe::App for App {
                     }
                     if self.scanning && self.found.lock().unwrap().is_some() {
                         self.scanning = false;
+                        if std::mem::take(&mut self.auto_pending) && self.rig.is_none() && self.s.rig.method == Method::Flex {
+                            // connect to the only radio heard, or to the saved one when several answer
+                            let target = match &*self.found.lock().unwrap() {
+                                Some(Ok(list)) if list.len() == 1 => Some(format!("{}:{}", list[0].ip, list[0].port)),
+                                Some(Ok(list)) => list
+                                    .iter()
+                                    .map(|f| format!("{}:{}", f.ip, f.port))
+                                    .find(|a| a.split(':').next() == self.s.rig.addr.split(':').next()),
+                                _ => None,
+                            };
+                            if let Some(a) = target {
+                                self.s.rig.addr = a;
+                                self.start_rig();
+                            }
+                        }
                     }
 
                     // ---- FlexRadio controls
