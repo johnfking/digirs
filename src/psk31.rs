@@ -2,6 +2,11 @@
 //! BPSK63/125/250 are the same signal at 2x/4x/8x the symbol rate (`speed` = 1, 2, 4, 8).
 
 use crate::dsp::{C32, RATE, TAU};
+use crate::fec::{Encoder as ConvEncoder, Viterbi};
+
+/// QPSK uses the K=5 convolutional code of G3PLX's QPSK31 (polynomials 0x17 and 0x19).
+const QPSK_CODE: (usize, u32, u32) = (5, 0x17, 0x19);
+const QPSK_TRACE: usize = 60;
 use crate::varicode_table::VARICODE;
 
 /// Speed multipliers offered: 1 = BPSK31, 2 = BPSK63, 4 = BPSK125, 8 = BPSK250.
@@ -13,6 +18,10 @@ pub fn baud(speed: u32) -> f32 {
 }
 
 /// Conventional name: BPSK31, BPSK63, BPSK125, BPSK250.
+pub fn qpsk_name(speed: u32) -> String {
+    name(speed).replace("BPSK", "QPSK")
+}
+
 pub fn name(speed: u32) -> String {
     match speed {
         2 => "BPSK63",
@@ -97,11 +106,41 @@ pub struct Modulator {
     freq: f32,
     phase: f32,
     cur: f32, // current symbol phasor sign (+1/-1)
+    qpsk: Option<(ConvEncoder, (f32, f32))>,
 }
 
 impl Modulator {
     pub fn new(speed: u32, freq: f32) -> Self {
-        Self { sps: sps(speed), freq, phase: 0.0, cur: 1.0 }
+        Self { sps: sps(speed), freq, phase: 0.0, cur: 1.0, qpsk: None }
+    }
+
+    pub fn new_qpsk(speed: u32, freq: f32) -> Self {
+        Self { qpsk: Some((ConvEncoder::new(QPSK_CODE), (1.0, 0.0))), ..Self::new(speed, freq) }
+    }
+
+    /// QPSK: every bit goes through the convolutional encoder; the two output bits pick the phase step.
+    fn modulate_qpsk(&mut self, bits: &[bool], amp: f32, out: &mut Vec<f32>) {
+        let w = TAU * self.freq / RATE;
+        for &bit in bits {
+            let (enc, cur) = self.qpsk.as_mut().unwrap();
+            let sym = enc.encode(bit) & 3;
+            // rotation = 180 degrees + 90 degrees * ((4 - sym) & 3), as in Fldigi
+            let k = (4 - sym) & 3;
+            let (rs, rc) = (std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * k as f32).sin_cos();
+            let next = (cur.0 * rc - cur.1 * rs, cur.0 * rs + cur.1 * rc);
+            let prev = *cur;
+            for i in 0..self.sps {
+                let c = (std::f32::consts::PI * i as f32 / self.sps as f32).cos();
+                let (a, b) = (0.5 * (1.0 + c), 0.5 * (1.0 - c));
+                let (ii, qq) = (a * prev.0 + b * next.0, a * prev.1 + b * next.1);
+                out.push(amp * (ii * self.phase.cos() + qq * self.phase.sin()));
+                self.phase += w;
+                if self.phase > TAU {
+                    self.phase -= TAU;
+                }
+            }
+            *cur = next;
+        }
     }
 
     /// Modulate a bit stream (true = no phase change, false = reversal).
@@ -131,10 +170,20 @@ impl Modulator {
         }
         bits.extend(std::iter::repeat(false).take(16));
         let mut out = Vec::with_capacity(bits.len() * self.sps);
-        self.modulate(&bits, amp, &mut out);
+        if self.qpsk.is_some() {
+            // flush the encoder and the receiver's traceback with a run of zeros
+            bits.extend(std::iter::repeat(false).take(QPSK_TRACE + 8));
+            self.modulate_qpsk(&bits, amp, &mut out);
+        } else {
+            self.modulate(&bits, amp, &mut out);
+        }
         // short tail of reversals (decodes to nothing) then fade out to avoid a key click
         let tail = vec![false; 4];
-        self.modulate(&tail, amp, &mut out);
+        if self.qpsk.is_some() {
+            self.modulate_qpsk(&tail, amp, &mut out);
+        } else {
+            self.modulate(&tail, amp, &mut out);
+        }
         let n = out.len();
         let fade = (self.sps * 2).min(n);
         for i in 0..fade {
@@ -148,6 +197,9 @@ impl Modulator {
 // ------------------------------------------------------------- demodulator
 
 pub struct Demodulator {
+    qdec: Option<Viterbi>,
+    /// QPSK: bits decoded since the signal appeared (the first ones are junk while the decoder settles)
+    qbits: usize,
     speed: u32,
     blk: usize,
     freq: f32,
@@ -172,6 +224,8 @@ impl Demodulator {
     pub fn new(speed: u32, freq: f32) -> Self {
         let speed = speed.clamp(1, 8);
         Self {
+            qdec: None,
+            qbits: 0,
             speed,
             blk: sps(speed) / SUB,
             freq,
@@ -191,6 +245,10 @@ impl Demodulator {
             m: C32::default(),
             locked: false,
         }
+    }
+
+    pub fn new_qpsk(speed: u32, freq: f32) -> Self {
+        Self { qdec: Some(Viterbi::new(QPSK_CODE, QPSK_TRACE)), ..Self::new(speed, freq) }
     }
 
     pub fn set_freq(&mut self, f: f32) {
@@ -267,33 +325,68 @@ impl Demodulator {
         }
         let d = s.mul_conj(self.prev_sym);
         self.prev_sym = s;
+        let qpsk = self.qdec.is_some();
         let bit = d.re > 0.0;
 
-        // Signal lock. Squaring the differential phasor maps BPSK's 0/180 degree ambiguity onto one
-        // point, rotated only by the frequency error. Averaging unit vectors of d^2 gives a
-        // concentration |m| near 1 for a real signal (even when off-frequency) and ~0.2 for noise.
+        // Signal lock. Raising the differential phasor to the power of the constellation size (2 for BPSK,
+        // 4 for QPSK) maps every valid phase step onto one point, rotated only by the frequency error.
+        // Averaging unit vectors gives a concentration |m| near 1 for a real signal (even when off
+        // frequency) and ~0.2 for noise.
         let n2 = d.re * d.re + d.im * d.im + 1e-12;
-        let u = C32::new((d.re * d.re - d.im * d.im) / n2, 2.0 * d.re * d.im / n2);
+        let mut u = C32::new((d.re * d.re - d.im * d.im) / n2, 2.0 * d.re * d.im / n2);
+        if qpsk {
+            u = C32::new(u.re * u.re - u.im * u.im, 2.0 * u.re * u.im);
+        }
         self.m.re = 0.9 * self.m.re + 0.1 * u.re;
         self.m.im = 0.9 * self.m.im + 0.1 * u.im;
         self.coh = self.m.mag();
         if !self.locked && self.coh > 0.65 {
             self.locked = true;
+            self.qbits = 0;
         } else if self.locked && self.coh < 0.5 {
             self.locked = false;
             self.vdec = VaricodeDecoder::new();
+            if let Some(v) = self.qdec.as_mut() {
+                v.reset();
+            }
         }
 
         if self.locked && self.afc {
             // decision-directed frequency error (rad per symbol -> Hz)
-            let err = if bit { d.arg() } else { wrap_pi(d.arg() - std::f32::consts::PI) };
+            let err = if qpsk {
+                let q = std::f32::consts::FRAC_PI_2;
+                wrap_pi(d.arg() - (d.arg() / q).round() * q)
+            } else if bit {
+                d.arg()
+            } else {
+                wrap_pi(d.arg() - std::f32::consts::PI)
+            };
             self.afc_off += 0.15 * err * baud(self.speed) / TAU;
-            let lim = 7.0 * self.speed as f32; // lock metric is unambiguous to about +/-0.25 baud
+            // the lock metric is unambiguous to about +/-0.25 baud (BPSK) or +/-0.125 baud (QPSK)
+            let lim = if qpsk { 3.5 } else { 7.0 } * self.speed as f32;
             self.afc_off = self.afc_off.clamp(-lim, lim);
         } else if !self.locked {
             self.afc_off *= 0.98; // drift back to the tuned frequency while there is no signal
         }
-        let decoded = self.vdec.push(bit);
+
+        let decoded = if let Some(v) = self.qdec.as_mut() {
+            // This code's baseband is the conjugate of the transmitted phasor, so the step is -arg(d).
+            let ang = (-d.arg()).rem_euclid(TAU);
+            let mut bits = ((ang / std::f32::consts::FRAC_PI_2 + 0.5) as u32) & 3;
+            bits = (4 - bits) & 3;
+            let sym = [if bits & 1 != 0 { 255 } else { 0 }, if bits & 2 != 0 { 0 } else { 255 }];
+            let (b, _) = v.decode(sym);
+            // the first bits out of the decoder are junk until its traceback has filled
+            self.qbits += 1;
+            if self.qbits <= QPSK_TRACE + 12 {
+                self.vdec = VaricodeDecoder::new();
+                None
+            } else {
+                self.vdec.push(b)
+            }
+        } else {
+            self.vdec.push(bit)
+        };
         if self.locked {
             if let Some(c) = decoded {
                 if c != '\r' {
@@ -426,5 +519,50 @@ mod tests {
     fn offset_and_noise() {
         let out = loopback(1000.0, 1004.0, 0.4, 1234);
         assert!(out.contains("K1ABC K1ABC"), "got {out:?}");
+    }
+
+    fn qpsk_loop(speed: u32, tx_freq: f32, rx_freq: f32, noise: f32, lead: usize) -> String {
+        let msg = "CQ CQ DE K1ABC K1ABC PSE K";
+        let mut m = Modulator::new_qpsk(speed, tx_freq);
+        let mut audio = vec![0.0f32; lead];
+        audio.extend(m.transmit_text(msg, 0.5));
+        audio.extend(vec![0.0; 4000]);
+        let mut seed = 2468 + speed;
+        for a in audio.iter_mut() {
+            *a += noise * lcg(&mut seed);
+        }
+        let mut d = Demodulator::new_qpsk(speed, rx_freq);
+        let mut out = String::new();
+        d.process(&audio, &mut out);
+        out
+    }
+
+    #[test]
+    fn qpsk_clean_all_speeds() {
+        for &sp in &SPEEDS {
+            let out = qpsk_loop(sp, 1000.0, 1000.0, 0.0, 777);
+            assert!(out.contains("CQ CQ DE K1ABC K1ABC PSE K"), "{} clean: got {out:?}", qpsk_name(sp));
+        }
+    }
+
+    #[test]
+    fn qpsk_noise_and_offset() {
+        for &sp in &SPEEDS {
+            let out = qpsk_loop(sp, 1000.0, 1000.0, 0.15 / (sp as f32).sqrt(), 1234);
+            assert!(out.contains("K1ABC K1ABC"), "{} noisy: got {out:?}", qpsk_name(sp));
+            let off = 2.0 * sp as f32;
+            let out = qpsk_loop(sp, 1000.0, 1000.0 + off, 0.1 / (sp as f32).sqrt(), 1234);
+            assert!(out.contains("K1ABC K1ABC"), "{} +{off} Hz: got {out:?}", qpsk_name(sp));
+        }
+    }
+
+    #[test]
+    fn qpsk_squelch_stays_closed_on_noise() {
+        let mut seed = 99;
+        let noise: Vec<f32> = (0..8000 * 60).map(|_| 0.3 * lcg(&mut seed)).collect();
+        let mut d = Demodulator::new_qpsk(1, 1000.0);
+        let mut out = String::new();
+        d.process(&noise, &mut out);
+        assert!(out.len() <= 3, "decoded junk from pure noise: {out:?}");
     }
 }
