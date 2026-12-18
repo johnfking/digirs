@@ -5,6 +5,7 @@ mod audio;
 mod dsp;
 mod flex;
 mod netaudio;
+mod olivia;
 mod psk31;
 mod rig;
 mod rtty;

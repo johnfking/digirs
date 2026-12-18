@@ -12,7 +12,7 @@ A from-scratch replacement for Fldigi's core workflow, with first-class FlexRadi
 *Flex controls against the simulated radio in examples/fake_flex.rs (digirs --demo --fake-flex). Not a real radio.*
 
 ## Features
-- **Modes:** BPSK31 and RTTY (45.45 baud / 170 Hz), receive and transmit
+- **Modes:** BPSK31, RTTY (45.45 baud / 170 Hz) and Olivia MFSK (4-256 tones, 125-2000 Hz), receive and transmit
 - **Waterfall:** live, click/drag to tune, PSK31 AFC
 - **FlexRadio (SmartSDR API):** LAN discovery, slice frequency/mode/TX-slice control, RF and tune power,
   TUNE, PTT, and audio carried over the network (VITA-49 DAX streams), so no DAX driver or sound card is needed
@@ -39,3 +39,5 @@ Windows: allow DigiRS through the firewall (UDP) so Flex network audio can reach
 
 ## License
 GPL-3.0-only. See [LICENSE](LICENSE).
+
+The Olivia modem is a Rust port of the algorithm by Pawel Jalocha (SP9VRC) as implemented in Fldigi (GPL). It is verified by loopback tests only so far, not yet against signals from other Olivia software. Reversed tone order, Contestia and 8-bit characters are not implemented.

@@ -1,4 +1,5 @@
 use crate::audio::{self, Audio};
+use crate::olivia;
 use crate::psk31;
 use crate::rig::{self, Method, Rig, RigCfg};
 use crate::rtty;
@@ -20,6 +21,7 @@ const CARD: Color32 = Color32::from_rgb(24, 28, 39);
 pub enum Mode {
     Psk31,
     Rtty,
+    Olivia,
 }
 
 impl Mode {
@@ -27,6 +29,7 @@ impl Mode {
         match self {
             Mode::Psk31 => "BPSK31",
             Mode::Rtty => "RTTY 45",
+            Mode::Olivia => "Olivia",
         }
     }
 }
@@ -48,6 +51,8 @@ struct Settings {
     macros: Vec<(String, String)>,
     #[serde(default)]
     rig: RigCfg,
+    #[serde(default)]
+    olivia: olivia::Config,
 }
 
 impl Default for Settings {
@@ -63,6 +68,7 @@ impl Default for Settings {
             output: String::new(),
             tx_level: 0.3,
             rig: RigCfg::default(),
+            olivia: olivia::Config::default(),
             afc: true,
             floor_db: -95.0,
             ceil_db: -35.0,
@@ -130,6 +136,7 @@ pub struct App {
     tex: Option<TextureHandle>,
     psk: psk31::Demodulator,
     rtty: rtty::Demodulator,
+    olivia: olivia::Demodulator,
     log: Vec<(Kind, String)>,
     tx_text: String,
     transmitting: bool,
@@ -181,6 +188,7 @@ impl App {
             test_ptt: false,
             notice: None,
             rtty: rtty::Demodulator::new(s.freq),
+            olivia: olivia::Demodulator::new(s.olivia, s.freq),
             psk,
             audio,
             in_devs: audio::input_devices(),
@@ -199,6 +207,7 @@ impl App {
         self.s.freq = f.clamp(200.0, MAX_HZ - 200.0).round();
         self.psk.set_freq(self.s.freq);
         self.rtty.set_freq(self.s.freq);
+        self.olivia.set_freq(self.s.freq);
     }
 
     fn append(&mut self, kind: Kind, text: &str) {
@@ -246,6 +255,7 @@ impl App {
         let mut audio = match self.s.mode {
             Mode::Psk31 => psk31::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Rtty => rtty::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
         };
         if self.s.rig.method != Method::None {
             let st = self.rig.as_ref().map(|r| r.status());
@@ -296,6 +306,7 @@ impl App {
             match self.s.mode {
                 Mode::Psk31 => self.psk.process(&samples, &mut out),
                 Mode::Rtty => self.rtty.process(&samples, &mut out),
+                Mode::Olivia => self.olivia.process(&samples, &mut out),
             }
             self.append(Kind::Rx, &out);
         }
@@ -325,7 +336,7 @@ impl eframe::App for App {
                 ui.label(RichText::new("DIGI").strong().size(20.0).color(ACCENT));
                 ui.label(RichText::new("RS").size(20.0).color(Color32::GRAY));
                 ui.add_space(18.0);
-                for m in [Mode::Psk31, Mode::Rtty] {
+                for m in [Mode::Psk31, Mode::Rtty, Mode::Olivia] {
                     if ui.selectable_label(self.s.mode == m, RichText::new(m.label()).size(14.0)).clicked() {
                         self.s.mode = m;
                     }
@@ -337,6 +348,14 @@ impl eframe::App for App {
                     String::new()
                 };
                 ui.label(RichText::new(format!("{:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                if self.s.mode == Mode::Olivia {
+                    let (txt, col) = if self.olivia.locked() {
+                        (format!("• sync  S/N {:.1}  {:+.0} Hz", self.olivia.snr(), self.olivia.freq_offset_hz()), Color32::from_rgb(70, 200, 120))
+                    } else {
+                        ("• no sync".to_string(), Color32::GRAY)
+                    };
+                    ui.label(RichText::new(txt).small().color(col));
+                }
                 if self.s.mode == Mode::Psk31 {
                     let (txt, col) = if self.psk.locked() { ("• signal", Color32::from_rgb(70, 200, 120)) } else { ("• no signal", Color32::GRAY) };
                     ui.label(RichText::new(txt).small().color(col));
@@ -677,6 +696,37 @@ impl eframe::App for App {
                         if ui.checkbox(&mut self.s.afc, "AFC (PSK31)").changed() {
                             self.psk.set_afc(self.s.afc);
                         }
+                        if self.s.mode == Mode::Olivia {
+                            let cur = self.s.olivia;
+                            let mut cfg = cur;
+                            egui::ComboBox::from_label("Tones")
+                                .selected_text(cfg.tones.to_string())
+                                .show_ui(ui, |ui| {
+                                    for t in [4usize, 8, 16, 32, 64, 128, 256] {
+                                        ui.selectable_value(&mut cfg.tones, t, t.to_string());
+                                    }
+                                });
+                            egui::ComboBox::from_label("Bandwidth Hz")
+                                .selected_text(cfg.bandwidth.to_string())
+                                .show_ui(ui, |ui| {
+                                    for b in [125usize, 250, 500, 1000, 2000] {
+                                        ui.selectable_value(&mut cfg.bandwidth, b, b.to_string());
+                                    }
+                                });
+                            if cfg != cur {
+                                self.s.olivia = cfg.normalized();
+                                self.olivia = olivia::Demodulator::new(self.s.olivia, self.s.freq);
+                            }
+                            let c = self.s.olivia;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Olivia {}/{}: {:.1} baud, ~{:.1} chars/s. Both stations must use the same tones/bandwidth.",
+                                    c.tones, c.bandwidth, c.baud(), c.chars_per_second()
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
                         ui.add(egui::Slider::new(&mut self.s.floor_db, -130.0..=-40.0).text("Floor dB"));
                         ui.add(egui::Slider::new(&mut self.s.ceil_db, -80.0..=0.0).text("Ceiling dB"));
                         if ui.button("Auto-range waterfall").clicked() {
@@ -816,6 +866,16 @@ impl App {
         match self.s.mode {
             Mode::Psk31 => {
                 let (a, b) = (hz_to_x(f - psk31::BAUD / 2.0), hz_to_x(f + psk31::BAUD / 2.0));
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(70, 160, 255, 40),
+                );
+                painter.line_segment([egui::pos2(hz_to_x(f), img_rect.min.y), egui::pos2(hz_to_x(f), img_rect.max.y)], Stroke::new(1.0_f32, col));
+            }
+            Mode::Olivia => {
+                let half = self.s.olivia.bandwidth as f32 / 2.0;
+                let (a, b) = (hz_to_x(f - half), hz_to_x(f + half));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,
