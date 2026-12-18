@@ -34,6 +34,36 @@ impl Mode {
     }
 }
 
+/// A value the user set that the radio has not confirmed yet: (value, when it was last changed, last send).
+type Held = Option<(f32, std::time::Instant, std::time::Instant)>;
+
+/// A 0-100 slider for a radio setting. It keeps its own value while dragged and for 2 s afterwards, because
+/// the radio's confirmation arrives a moment later (re-seeding from it every frame made the slider snap back).
+/// Returns a `transmit set` command to send once, on release (never while dragging, so power never sweeps through
+/// intermediate values on a live transmitter).
+fn held_slider(ui: &mut egui::Ui, held: &mut Held, radio: Option<u32>, label: &str, key: &str) -> Option<String> {
+    let now = std::time::Instant::now();
+    if matches!(held, Some((_, t, _)) if now.duration_since(*t) > Duration::from_secs(2)) {
+        *held = None;
+    }
+    let mut v = held.map(|h| h.0).unwrap_or(radio.unwrap_or(0) as f32);
+    let r = ui.add(egui::Slider::new(&mut v, 0.0..=100.0).integer().text(label));
+    let mut cmd = None;
+    if r.changed() {
+        *held = Some((v, now, now));
+        if !r.dragged() {
+            cmd = Some(format!("transmit set {key}={}", v as u32)); // keyboard step
+        }
+    }
+    if r.drag_stopped() {
+        if let Some((hv, _, _)) = *held {
+            *held = Some((hv, now, now));
+            cmd = Some(format!("transmit set {key}={}", hv as u32));
+        }
+    }
+    cmd
+}
+
 /// HF bands offered as quick-tune buttons: (label, lower edge MHz, upper edge MHz).
 const BANDS: [(&str, f64, f64); 8] = [
     ("80", 3.5, 4.0),
@@ -162,6 +192,8 @@ pub struct App {
     psk: psk31::Demodulator,
     rtty: rtty::Demodulator,
     olivia: olivia::Demodulator,
+    rf_edit: Held,
+    tune_edit: Held,
     log: Vec<(Kind, String)>,
     tx_text: String,
     transmitting: bool,
@@ -214,6 +246,8 @@ impl App {
             notice: None,
             rtty: rtty::Demodulator::new(s.freq),
             olivia: olivia::Demodulator::new(s.olivia, s.freq),
+            rf_edit: None,
+            tune_edit: None,
             psk,
             audio,
             in_devs: audio::input_devices(),
@@ -610,15 +644,11 @@ impl eframe::App for App {
                                     });
                                 }
                                 ui.separator();
-                                let mut p = fx.rfpower.unwrap_or(0) as f32;
-                                let r = ui.add(egui::Slider::new(&mut p, 0.0..=100.0).integer().text("RF power %"));
-                                if r.drag_stopped() || r.lost_focus() {
-                                    cmds.push(format!("transmit set rfpower={}", p as u32));
+                                if let Some(c) = held_slider(ui, &mut self.rf_edit, fx.rfpower, "RF power %", "rfpower") {
+                                    cmds.push(c);
                                 }
-                                let mut tp = fx.tunepower.unwrap_or(0) as f32;
-                                let r = ui.add(egui::Slider::new(&mut tp, 0.0..=100.0).integer().text("Tune power %"));
-                                if r.drag_stopped() || r.lost_focus() {
-                                    cmds.push(format!("transmit set tunepower={}", tp as u32));
+                                if let Some(c) = held_slider(ui, &mut self.tune_edit, fx.tunepower, "Tune power %", "tunepower") {
+                                    cmds.push(c);
                                 }
                                 let tune_label = if fx.tuning { "Stop TUNE" } else { "TUNE (keys the radio)" };
                                 if ui.add_enabled(!self.transmitting, egui::Button::new(tune_label)).clicked() {
