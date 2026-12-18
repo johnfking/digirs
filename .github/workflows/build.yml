@@ -1,10 +1,23 @@
 name: build
-on: [push, pull_request]
+
+# Every push and pull request is built and tested on Windows and Linux.
+# A push to main also publishes a release, numbered by the run: build-1, build-2, build-3 ...
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: ubuntu-latest
+            name: linux-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -12,11 +25,49 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo build --release
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/digirs.exe, LICENSE, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath digirs-${{ matrix.name }}.zip
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir dist
+          cp target/release/digirs LICENSE README.md dist/
+          tar -czf digirs-${{ matrix.name }}.tar.gz -C dist .
       - uses: actions/upload-artifact@v4
         with:
-          name: digirs-${{ matrix.os }}
+          name: digirs-${{ matrix.name }}
           path: |
-            target/release/digirs
-            target/release/digirs.exe
+            digirs-${{ matrix.name }}.zip
+            digirs-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          tag="build-${{ github.run_number }}"
+          gh release create "$tag" release/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "DigiRS build ${{ github.run_number }}" \
+            --notes "$COMMIT_MESSAGE"

@@ -69,7 +69,10 @@ DigiRS is young. Be clear about what has been checked:
 
 ## Install
 
-Pre-built binaries are attached to the [Actions](https://github.com/johnfking/digirs/actions) runs for now.
+Download the latest build for Windows or Linux from [Releases](https://github.com/johnfking/digirs/releases).
+Every change to `main` is built and published automatically, numbered build-1, build-2 and so on. On Linux the
+binary needs the ALSA and X11 or Wayland libraries that a desktop already has.
+
 Or build it yourself:
 
 ```
