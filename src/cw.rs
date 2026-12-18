@@ -245,9 +245,20 @@ impl Demodulator {
     /// Key-up length that ends a character: twice the element gap. The element gap is the shortest recent
     /// gap, which is right even while the dit estimate is still wrong at the start of a transmission.
     fn char_gap(&self) -> f32 {
-        match self.gaps.iter().copied().fold(f32::MAX, f32::min) {
-            g if g < f32::MAX => 2.0 * g,
-            _ => 2.5 * self.dit, // nothing heard yet: be a little generous
+        if self.gaps.is_empty() {
+            return 2.5 * self.dit; // nothing heard yet: be a little generous
+        }
+        // a low quartile rather than the minimum: one stray short gap (a glitch or fade) must not
+        // make every element look like its own character
+        let mut g: Vec<f32> = self.gaps.iter().copied().collect();
+        g.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let eg = g[if g.len() >= 8 { g.len() / 4 } else { 0 }];
+        let c = 2.0 * eg;
+        // once the speed is known, the gap between characters can't plausibly be shorter than this
+        if self.history.len() >= 8 {
+            c.max(1.5 * self.dit)
+        } else {
+            c
         }
     }
 
@@ -463,6 +474,25 @@ mod wavcheck {
             f += 10.0;
         }
         eprintln!("samples {} peak freq {}", x.len(), best.1);
+        if let Ok(p2) = std::env::var("DIGIRS_PRIME") {
+            // decode the second file after the decoder has already listened to the first one
+            let b = std::fs::read(p2).unwrap();
+            let y: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+            let mut d = Demodulator::new(20, 600.0);
+            let mut sink = String::new();
+            d.process(&y, &mut sink);
+            eprintln!("after prime: dit {} gaps {:?} history {:?} peak {} floor {} ref {}", d.dit, d.gaps, d.history, d.peak, d.floor, d.ref_peak);
+            let mut out = String::new();
+            d.process(&x, &mut out);
+            eprintln!("end: dit {} gaps {:?} history {:?}", d.dit, d.gaps, d.history);
+            eprintln!("--- primed wpm_est {:.1}\n{out}", d.wpm_est);
+        }
+        for wpm in [5u32, 12, 20, 40] {
+            let mut d = Demodulator::new(wpm, 600.0);
+            let mut out = String::new();
+            d.process(&x, &mut out);
+            eprintln!("--- start wpm {wpm}: {out}");
+        }
         for fr in [best.1 - 10.0, best.1, best.1 + 10.0] {
             let mut d = Demodulator::new(20, fr);
             let mut out = String::new();
