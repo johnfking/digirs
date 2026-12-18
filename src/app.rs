@@ -123,6 +123,10 @@ impl Default for Sections {
     }
 }
 
+fn one() -> u32 {
+    1
+}
+
 fn default_contestia() -> olivia::Config {
     olivia::Config::contestia_default()
 }
@@ -148,6 +152,9 @@ struct Settings {
     olivia: olivia::Config,
     #[serde(default)]
     rtty: rtty::Config,
+    /// BPSK speed multiplier: 1 = BPSK31, 2 = BPSK63, 4 = BPSK125, 8 = BPSK250
+    #[serde(default = "one")]
+    psk_speed: u32,
     #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
@@ -186,6 +193,7 @@ impl Default for Settings {
             rig: RigCfg::default(),
             olivia: olivia::Config::default(),
             rtty: rtty::Config::default(),
+            psk_speed: 1,
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -215,9 +223,9 @@ struct Demo {
 
 impl Demo {
     fn new() -> Self {
-        let a = psk31::Modulator::new(1000.0)
+        let a = psk31::Modulator::new(1, 1000.0)
             .transmit_text("CQ CQ CQ de W1AW W1AW W1AW pse k\nCQ CQ CQ de W1AW W1AW W1AW pse k\n", 0.30);
-        let b = psk31::Modulator::new(1650.0)
+        let b = psk31::Modulator::new(1, 1650.0)
             .transmit_text("W1AW de K1ABC K1ABC ur 599 599 in Ohio, name John. btu\n", 0.12);
         let n = a.len().max(b.len()) + 16_000;
         let mut seed = 99u32;
@@ -310,7 +318,7 @@ impl App {
         let mut audio = Audio::new();
         audio.open_input(&s.input);
         audio.open_output(&s.output);
-        let mut psk = psk31::Demodulator::new(s.freq);
+        let mut psk = psk31::Demodulator::new(s.psk_speed, s.freq);
         psk.set_afc(s.afc);
         let rig = (s.rig.ready() && s.rig.auto_connect).then(|| {
             let net = s.rig.method == Method::Flex && s.rig.net_audio;
@@ -349,6 +357,15 @@ impl App {
         }
     }
 
+    /// Label of a mode with its current speed, e.g. "BPSK63" or "RTTY 45".
+    fn mode_label(&self, m: Mode) -> String {
+        match m {
+            Mode::Psk31 => psk31::name(self.s.psk_speed),
+            Mode::Rtty => format!("RTTY {}", self.s.rtty.baud as u32),
+            _ => m.label().to_string(),
+        }
+    }
+
     fn select_mode(&mut self, m: Mode) {
         if m != self.s.mode {
             self.s.set_freq_for(self.s.mode, self.s.freq);
@@ -373,10 +390,24 @@ impl App {
         }
         match m {
             Mode::Psk31 => {
+                let cur = self.s.psk_speed;
+                let mut sp = cur;
+                egui::ComboBox::from_id_source((scope, "psk_speed"))
+                    .selected_text(format!("{} ({:.0} baud)", psk31::name(sp), psk31::baud(sp)))
+                    .show_ui(ui, |ui| {
+                        for v in psk31::SPEEDS {
+                            ui.selectable_value(&mut sp, v, psk31::name(v));
+                        }
+                    });
+                if sp != cur {
+                    self.s.psk_speed = sp;
+                    self.psk = psk31::Demodulator::new(sp, self.s.freq);
+                    self.psk.set_afc(self.s.afc);
+                }
                 if ui.checkbox(&mut self.s.afc, "AFC (follows drifting signals)").changed() {
                     self.psk.set_afc(self.s.afc);
                 }
-                ui.label(RichText::new("BPSK31: 31.25 baud, one carrier").small().weak());
+                ui.label(RichText::new("One carrier; faster speeds need a stronger, cleaner signal.").small().weak());
             }
             Mode::Rtty => {
                 let cur = self.s.rtty;
@@ -500,7 +531,7 @@ impl App {
             return;
         }
         let mut audio = match self.s.mode {
-            Mode::Psk31 => psk31::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
+            Mode::Psk31 => psk31::Modulator::new(self.s.psk_speed, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Rtty => rtty::Modulator::new(self.s.rtty, self.s.freq).transmit_text(&text, self.s.tx_level),
             Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
             Mode::Contestia => olivia::Modulator::new(self.s.contestia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
@@ -586,7 +617,7 @@ impl eframe::App for App {
                 ui.label(RichText::new("RS").size(20.0).color(Color32::GRAY));
                 ui.add_space(18.0);
                 for m in Mode::ALL {
-                    if ui.selectable_label(self.s.mode == m, RichText::new(m.label()).size(14.0)).clicked() {
+                    if ui.selectable_label(self.s.mode == m, RichText::new(self.mode_label(m)).size(14.0)).clicked() {
                         self.select_mode(m);
                     }
                 }
@@ -667,7 +698,7 @@ impl eframe::App for App {
                     ui.add_space(8.0);
                     if self.s.sections.mode {
                         let m = self.s.mode;
-                        card(ui, &format!("{} settings", m.label()), |ui| {
+                        card(ui, &format!("{} settings", self.mode_label(m)), |ui| {
                             self.mode_controls(ui, m, "card", false);
                         });
                     }
@@ -840,7 +871,7 @@ impl eframe::App for App {
                                     if ui.button(format!("Create slice ({:.3} DIGU)", dials[3])).clicked() {
                                         cmds.push(format!("slice create freq={:.6} mode=digu", dials[3]));
                                     }
-                                    ui.label(RichText::new(format!("Or open a slice on a band ({} frequencies)", mode.label())).small().weak());
+                                    ui.label(RichText::new(format!("Or open a slice on a band ({} frequencies)", self.mode_label(mode))).small().weak());
                                     ui.horizontal_wrapped(|ui| {
                                         for (i, (name, _, _)) in BANDS.iter().enumerate() {
                                             if ui.button(*name).on_hover_text(format!("{:.3} MHz", dials[i])).clicked() {
@@ -864,7 +895,7 @@ impl eframe::App for App {
                                     if (r.lost_focus() || r.drag_stopped()) && (khz - sl.freq_mhz * 1000.0).abs() > 1e-6 {
                                         cmds.push(format!("slice tune {} {:.6}", sl.index, khz / 1000.0));
                                     }
-                                    ui.label(RichText::new(format!("Band ({} frequencies)", mode.label())).small().weak());
+                                    ui.label(RichText::new(format!("Band ({} frequencies)", self.mode_label(mode))).small().weak());
                                     ui.horizontal_wrapped(|ui| {
                                         for (i, (name, lo, hi)) in BANDS.iter().enumerate() {
                                             let here = sl.freq_mhz >= *lo && sl.freq_mhz <= *hi;
@@ -1056,7 +1087,7 @@ if self.s.sections.macros {
             egui::Window::new("Mode settings").open(&mut open).default_width(380.0).collapsible(false).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for m in Mode::ALL {
-                        if ui.selectable_label(self.settings_tab == m.index(), m.label()).clicked() {
+                        if ui.selectable_label(self.settings_tab == m.index(), self.mode_label(m)).clicked() {
                             self.settings_tab = m.index();
                         }
                     }
@@ -1067,10 +1098,10 @@ if self.s.sections.macros {
                 ui.separator();
                 if self.settings_tab < Mode::ALL.len() {
                     let m = Mode::ALL[self.settings_tab];
-                    ui.label(RichText::new(format!("{} settings, whichever mode is active", m.label())).small().weak());
+                    ui.label(RichText::new(format!("{} settings, whichever mode is active", self.mode_label(m))).small().weak());
                     ui.add_space(4.0);
                     self.mode_controls(ui, m, "win", true);
-                    if m != self.s.mode && ui.button(format!("Switch to {}", m.label())).clicked() {
+                    if m != self.s.mode && ui.button(format!("Switch to {}", self.mode_label(m))).clicked() {
                         self.select_mode(m);
                     }
                 } else {
@@ -1206,7 +1237,7 @@ impl App {
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
         match self.s.mode {
             Mode::Psk31 => {
-                let (a, b) = (hz_to_x(f - psk31::BAUD / 2.0), hz_to_x(f + psk31::BAUD / 2.0));
+                let (a, b) = (hz_to_x(f - psk31::baud(self.s.psk_speed) / 2.0), hz_to_x(f + psk31::baud(self.s.psk_speed) / 2.0));
                 painter.rect_filled(
                     Rect::from_min_max(egui::pos2(a, img_rect.min.y), egui::pos2(b, img_rect.max.y)),
                     0.0,

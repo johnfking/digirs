@@ -1,12 +1,31 @@
-//! BPSK31 modulator and demodulator (8 kHz internal rate, 256 samples/symbol).
+//! BPSK modulator and demodulator (8 kHz internal rate). BPSK31 uses 256 samples/symbol; the faster
+//! BPSK63/125/250 are the same signal at 2x/4x/8x the symbol rate (`speed` = 1, 2, 4, 8).
 
 use crate::dsp::{C32, RATE, TAU};
 use crate::varicode_table::VARICODE;
 
-pub const BAUD: f32 = 31.25;
-const SPS: usize = 256; // samples per symbol at 8 kHz
+/// Speed multipliers offered: 1 = BPSK31, 2 = BPSK63, 4 = BPSK125, 8 = BPSK250.
+pub const SPEEDS: [u32; 4] = [1, 2, 4, 8];
 const SUB: usize = 16; // sub-blocks per symbol for timing recovery
-const BLK: usize = SPS / SUB;
+
+pub fn baud(speed: u32) -> f32 {
+    31.25 * speed as f32
+}
+
+/// Conventional name: BPSK31, BPSK63, BPSK125, BPSK250.
+pub fn name(speed: u32) -> String {
+    match speed {
+        2 => "BPSK63",
+        4 => "BPSK125",
+        8 => "BPSK250",
+        _ => "BPSK31",
+    }
+    .to_string()
+}
+
+fn sps(speed: u32) -> usize {
+    256 / speed.clamp(1, 8) as usize
+}
 
 // ---------------------------------------------------------------- varicode
 
@@ -74,14 +93,15 @@ impl VaricodeDecoder {
 // --------------------------------------------------------------- modulator
 
 pub struct Modulator {
+    sps: usize,
     freq: f32,
     phase: f32,
     cur: f32, // current symbol phasor sign (+1/-1)
 }
 
 impl Modulator {
-    pub fn new(freq: f32) -> Self {
-        Self { freq, phase: 0.0, cur: 1.0 }
+    pub fn new(speed: u32, freq: f32) -> Self {
+        Self { sps: sps(speed), freq, phase: 0.0, cur: 1.0 }
     }
 
     /// Modulate a bit stream (true = no phase change, false = reversal).
@@ -89,8 +109,8 @@ impl Modulator {
         let w = TAU * self.freq / RATE;
         for &bit in bits {
             let next = if bit { self.cur } else { -self.cur };
-            for i in 0..SPS {
-                let c = (std::f32::consts::PI * i as f32 / SPS as f32).cos();
+            for i in 0..self.sps {
+                let c = (std::f32::consts::PI * i as f32 / self.sps as f32).cos();
                 let a = 0.5 * (1.0 + c) * self.cur + 0.5 * (1.0 - c) * next;
                 out.push(amp * a * self.phase.cos());
                 self.phase += w;
@@ -110,15 +130,16 @@ impl Modulator {
             encode_char(c, &mut bits);
         }
         bits.extend(std::iter::repeat(false).take(16));
-        let mut out = Vec::with_capacity(bits.len() * SPS);
+        let mut out = Vec::with_capacity(bits.len() * self.sps);
         self.modulate(&bits, amp, &mut out);
         // short tail of reversals (decodes to nothing) then fade out to avoid a key click
         let tail = vec![false; 4];
         self.modulate(&tail, amp, &mut out);
         let n = out.len();
-        for i in 0..SPS * 2 {
+        let fade = (self.sps * 2).min(n);
+        for i in 0..fade {
             let k = n - 1 - i;
-            out[k] *= i as f32 / (SPS * 2) as f32;
+            out[k] *= i as f32 / fade as f32;
         }
         out
     }
@@ -127,6 +148,8 @@ impl Modulator {
 // ------------------------------------------------------------- demodulator
 
 pub struct Demodulator {
+    speed: u32,
+    blk: usize,
     freq: f32,
     afc: bool,
     afc_off: f32,
@@ -146,8 +169,11 @@ pub struct Demodulator {
 }
 
 impl Demodulator {
-    pub fn new(freq: f32) -> Self {
+    pub fn new(speed: u32, freq: f32) -> Self {
+        let speed = speed.clamp(1, 8);
         Self {
+            speed,
+            blk: sps(speed) / SUB,
             freq,
             afc: true,
             afc_off: 0.0,
@@ -193,7 +219,7 @@ impl Demodulator {
                 self.phase -= TAU;
             }
             self.nacc += 1;
-            if self.nacc == BLK {
+            if self.nacc == self.blk {
                 let z = self.acc;
                 self.acc = C32::default();
                 self.nacc = 0;
@@ -261,8 +287,9 @@ impl Demodulator {
         if self.locked && self.afc {
             // decision-directed frequency error (rad per symbol -> Hz)
             let err = if bit { d.arg() } else { wrap_pi(d.arg() - std::f32::consts::PI) };
-            self.afc_off += 0.15 * err * BAUD / TAU;
-            self.afc_off = self.afc_off.clamp(-7.0, 7.0); // lock metric is unambiguous to about +/-7.8 Hz
+            self.afc_off += 0.15 * err * baud(self.speed) / TAU;
+            let lim = 7.0 * self.speed as f32; // lock metric is unambiguous to about +/-0.25 baud
+            self.afc_off = self.afc_off.clamp(-lim, lim);
         } else if !self.locked {
             self.afc_off *= 0.98; // drift back to the tuned frequency while there is no signal
         }
@@ -328,8 +355,12 @@ mod tests {
     }
 
     fn loopback(tx_freq: f32, rx_freq: f32, noise: f32, lead: usize) -> String {
+        loopback_at(1, tx_freq, rx_freq, noise, lead)
+    }
+
+    fn loopback_at(speed: u32, tx_freq: f32, rx_freq: f32, noise: f32, lead: usize) -> String {
         let msg = "CQ CQ DE K1ABC K1ABC PSE K";
-        let mut m = Modulator::new(tx_freq);
+        let mut m = Modulator::new(speed, tx_freq);
         let mut audio = vec![0.0f32; lead];
         audio.extend(m.transmit_text(msg, 0.5));
         audio.extend(vec![0.0; 2000]);
@@ -337,10 +368,35 @@ mod tests {
         for a in audio.iter_mut() {
             *a += noise * lcg(&mut seed);
         }
-        let mut d = Demodulator::new(rx_freq);
+        let mut d = Demodulator::new(speed, rx_freq);
         let mut out = String::new();
         d.process(&audio, &mut out);
         out
+    }
+
+    #[test]
+    fn names() {
+        let n: Vec<String> = SPEEDS.iter().map(|&s| name(s)).collect();
+        assert_eq!(n, ["BPSK31", "BPSK63", "BPSK125", "BPSK250"]);
+    }
+
+    #[test]
+    fn faster_speeds_clean_and_noisy() {
+        for &sp in &SPEEDS {
+            let out = loopback_at(sp, 1000.0, 1000.0, 0.0, 777);
+            assert!(out.contains("CQ CQ DE K1ABC K1ABC PSE K"), "{} clean: got {out:?}", name(sp));
+            let out = loopback_at(sp, 1000.0, 1000.0, 0.6, 1234);
+            assert!(out.contains("K1ABC K1ABC"), "{} noisy: got {out:?}", name(sp));
+        }
+    }
+
+    #[test]
+    fn faster_speeds_with_offset() {
+        for &sp in &SPEEDS {
+            let off = 4.0 * sp as f32;
+            let out = loopback_at(sp, 1000.0, 1000.0 + off, 0.3, 1234);
+            assert!(out.contains("K1ABC K1ABC"), "{} +{off} Hz: got {out:?}", name(sp));
+        }
     }
 
     #[test]
@@ -353,7 +409,7 @@ mod tests {
     fn squelch_stays_closed_on_noise() {
         let mut seed = 777;
         let noise: Vec<f32> = (0..8000 * 60).map(|_| 0.3 * lcg(&mut seed)).collect();
-        let mut d = Demodulator::new(1000.0);
+        let mut d = Demodulator::new(1, 1000.0);
         let mut out = String::new();
         d.process(&noise, &mut out);
         assert!(out.len() <= 3, "decoded junk from pure noise: {out:?}");
