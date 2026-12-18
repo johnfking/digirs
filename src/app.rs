@@ -175,6 +175,14 @@ fn one() -> u32 {
     1
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn default_vol() -> f32 {
+    1.0
+}
+
 fn default_wpm() -> u32 {
     20
 }
@@ -193,6 +201,12 @@ struct Settings {
     his_call: String,
     input: String,
     output: String,
+    #[serde(default = "yes")]
+    monitor: bool,
+    #[serde(default)]
+    monitor_dev: String,
+    #[serde(default = "default_vol")]
+    monitor_vol: f32,
     tx_level: f32,
     afc: bool,
     floor_db: f32,
@@ -258,6 +272,9 @@ impl Default for Settings {
             his_call: String::new(),
             input: String::new(),
             output: String::new(),
+            monitor: true,
+            monitor_dev: String::new(),
+            monitor_vol: 1.0,
             tx_level: 0.3,
             rig: RigCfg::default(),
             olivia: olivia::Config::default(),
@@ -413,6 +430,7 @@ impl App {
         let mut audio = Audio::new();
         audio.open_input(&s.input);
         audio.open_output(&s.output);
+        audio.open_monitor(s.monitor, &s.monitor_dev);
         let mut psk = if s.psk_qpsk { psk31::Demodulator::new_qpsk(s.psk_speed, s.freq) } else { psk31::Demodulator::new(s.psk_speed, s.freq) };
         psk.set_afc(s.afc);
         let rig = (s.rig.ready() && s.rig.auto_connect).then(|| {
@@ -881,6 +899,9 @@ impl App {
         let mut samples: Vec<f32> = std::mem::take(&mut *self.audio.rx.lock().unwrap());
         if let Some(d) = &mut self.demo {
             samples = d.pull();
+        }
+        if !self.transmitting {
+            self.audio.monitor(&samples, self.s.monitor_vol * 4.0);
         }
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         self.level = (self.level * 0.9).max(peak);
@@ -1425,6 +1446,20 @@ if self.s.sections.audio {
                             self.in_devs = audio::input_devices();
                             self.out_devs = audio::output_devices();
                         }
+                        ui.separator();
+                        let mut mon_changed = ui.checkbox(&mut self.s.monitor, "Hear received audio on speakers").changed();
+                        if self.s.monitor {
+                            ui.label("Speakers / headphones");
+                            device_combo(ui, "mon", &self.out_devs, &mut self.s.monitor_dev, &mut mon_changed);
+                            ui.add(egui::Slider::new(&mut self.s.monitor_vol, 0.0..=1.0).text("Volume"));
+                        }
+                        if mon_changed {
+                            self.audio.open_monitor(self.s.monitor, &self.s.monitor_dev);
+                        }
+                        if let Some(e) = &self.audio.mon_error {
+                            ui.colored_label(TX_RED, format!("Speakers: {e}"));
+                        }
+                        ui.separator();
                         ui.add(egui::Slider::new(&mut self.s.tx_level, 0.02..=1.0).text("TX level"));
                         ui.label(RichText::new("Keep TX level low: ALC should barely move.").small().weak());
                     });

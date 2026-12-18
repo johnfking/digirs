@@ -11,6 +11,10 @@ pub struct Audio {
     pub rx: Arc<Mutex<Vec<f32>>>,
     /// 8 kHz mono samples queued for transmission.
     pub tx: Arc<Mutex<VecDeque<f32>>>,
+    /// 8 kHz audio queued for the speakers (receive monitor).
+    pub mon: Arc<Mutex<VecDeque<f32>>>,
+    mon_stream: Option<Stream>,
+    pub mon_error: Option<String>,
     in_stream: Option<Stream>,
     out_stream: Option<Stream>,
     pub in_error: Option<String>,
@@ -41,6 +45,9 @@ impl Audio {
         Self {
             rx: Arc::new(Mutex::new(Vec::new())),
             tx: Arc::new(Mutex::new(VecDeque::new())),
+            mon: Arc::new(Mutex::new(VecDeque::new())),
+            mon_stream: None,
+            mon_error: None,
             in_stream: None,
             out_stream: None,
             in_error: None,
@@ -95,6 +102,58 @@ impl Audio {
             Ok(s) => self.out_stream = Some(s),
             Err(e) => self.out_error = Some(e),
         }
+    }
+
+    /// Open (or close, with `enable == false`) the speaker monitor on the named output device.
+    pub fn open_monitor(&mut self, enable: bool, name: &str) {
+        self.mon_stream = None;
+        self.mon_error = None;
+        self.mon.lock().unwrap().clear();
+        if !enable {
+            return;
+        }
+        match self.try_open_monitor(name) {
+            Ok(s) => self.mon_stream = Some(s),
+            Err(e) => self.mon_error = Some(e),
+        }
+    }
+
+    pub fn monitor_on(&self) -> bool {
+        self.mon_stream.is_some()
+    }
+
+    /// Queue received audio for the speakers, keeping at most half a second buffered.
+    pub fn monitor(&self, samples: &[f32], gain: f32) {
+        if self.mon_stream.is_none() {
+            return;
+        }
+        if let Ok(mut q) = self.mon.lock() {
+            q.extend(samples.iter().map(|x| (x * gain).clamp(-1.0, 1.0)));
+            if q.len() > 4000 {
+                let drop = q.len() - 4000;
+                q.drain(..drop);
+            }
+        }
+    }
+
+    fn try_open_monitor(&self, name: &str) -> Result<Stream, String> {
+        let host = cpal::default_host();
+        let dev = find(host.output_devices().map_err(|e| e.to_string())?, name)
+            .or_else(|| host.default_output_device())
+            .ok_or("no output device")?;
+        let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
+        let fmt = cfg.sample_format();
+        let config: StreamConfig = cfg.into();
+        let shared = self.mon.clone();
+        let s = match fmt {
+            SampleFormat::F32 => build_out::<f32>(&dev, &config, shared),
+            SampleFormat::I16 => build_out::<i16>(&dev, &config, shared),
+            SampleFormat::U16 => build_out::<u16>(&dev, &config, shared),
+            SampleFormat::I32 => build_out::<i32>(&dev, &config, shared),
+            f => Err(format!("unsupported sample format {f:?}")),
+        }?;
+        s.play().map_err(|e| e.to_string())?;
+        Ok(s)
     }
 
     pub fn output_ok(&self) -> bool {
