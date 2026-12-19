@@ -1888,6 +1888,16 @@ impl App {
             }
         }
         if resp.hovered() {
+            // mouse wheel tunes: 1 Hz per notch, 10 Hz with Shift, 100 Hz with Ctrl
+            let (dy, shift, ctrl) = ui.input(|i| (if i.raw_scroll_delta.y != 0.0 { i.raw_scroll_delta.y } else { i.raw_scroll_delta.x }, i.modifiers.shift, i.modifiers.ctrl)); // Shift+wheel can arrive as horizontal
+            if dy != 0.0 {
+                let notches = (dy / 50.0).round();
+                let notches = if notches == 0.0 { dy.signum() } else { notches };
+                let step = if ctrl { 100.0 } else if shift { 10.0 } else { 1.0 };
+                self.set_freq(self.s.freq + notches * step);
+            }
+        }
+        if resp.hovered() {
             if let Some(p) = resp.hover_pos() {
                 let hz = (p.x - img_rect.min.x) / img_rect.width() * MAX_HZ;
                 painter.text(
