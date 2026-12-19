@@ -400,6 +400,8 @@ enum Kind {
 
 pub struct App {
     s: Settings,
+    /// when settings were last written to disk
+    last_persist: std::time::Instant,
     audio: Audio,
     in_devs: Vec<String>,
     out_devs: Vec<String>,
@@ -501,6 +503,7 @@ impl App {
             scanning: false,
             auto_pending: false,
             auto_scanned: false,
+            last_persist: std::time::Instant::now(),
             rig_ports: rig::list_ports(),
             ptt_on: false,
             test_ptt: false,
@@ -549,6 +552,21 @@ impl App {
             Mode::Ifkp => "IFKP".to_string(),
             Mode::Fsq => self.s.fsq.name().to_string(),
             _ => m.label().to_string(),
+        }
+    }
+
+    /// Write the settings to disk within a couple of seconds of any change, so a crash or kill loses nothing.
+    fn persist_settings(&mut self, frame: &mut eframe::Frame) {
+        if self.demo.is_some() || self.last_persist.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_persist = std::time::Instant::now();
+        if let Some(st) = frame.storage_mut() {
+            let before = st.get_string("settings");
+            eframe::set_value(st, "settings", &self.s);
+            if st.get_string("settings") != before {
+                st.flush();
+            }
         }
     }
 
@@ -1032,7 +1050,8 @@ impl eframe::App for App {
         self.rig = None; // Drop un-keys the radio and removes the DAX streams
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.persist_settings(frame);
         self.process_audio();
         ctx.request_repaint_after(Duration::from_millis(30));
 
