@@ -1,3 +1,4 @@
+use crate::browser::Browser;
 use crate::audio::{self, Audio};
 use crate::cw;
 use crate::dominoex;
@@ -156,6 +157,7 @@ impl Mode {
 
 /// Which cards of the right-hand panel are shown.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)] // a settings file saved before a panel existed must still load
 struct Sections {
     radio: bool,
     flex: bool,
@@ -164,11 +166,13 @@ struct Sections {
     audio: bool,
     receive: bool,
     macros: bool,
+    /// the signal list between the text window and the waterfall
+    signals: bool,
 }
 
 impl Default for Sections {
     fn default() -> Self {
-        Sections { radio: true, flex: true, mode: true, station: true, audio: true, receive: true, macros: true }
+        Sections { radio: true, flex: true, mode: true, station: true, audio: true, receive: true, macros: true, signals: true }
     }
 }
 
@@ -469,6 +473,7 @@ pub struct App {
     fsq: fsq::Demodulator,
     settings_open: bool,
     logbook: Logbook,
+    browser: Browser,
     /// the Log QSO dialog, while it is open
     qso_draft: Option<Qso>,
     log_open: bool,
@@ -578,6 +583,7 @@ impl App {
             ifkp: ifkp::Demodulator::new(s.freq),
             fsq: fsq::Demodulator::new(s.fsq, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
+            browser: Browser::new(),
             logbook: Logbook::open(if demo { None } else { Some(dirs_dir().join("digirs-log.adi")) }),
             qso_draft: None,
             log_open: false,
@@ -1184,6 +1190,14 @@ impl App {
         self.level = (self.level * 0.9).max(peak);
         let (floor, ceil) = (self.s.floor_db, self.s.ceil_db);
         self.wf.feed(&samples, floor, ceil);
+        {
+            // list the carriers on the waterfall; in the PSK modes also decode each one
+            let decode = self.s.sections.signals && self.s.mode == Mode::Psk31 && !self.transmitting;
+            if !decode {
+                self.browser.clear();
+            }
+            self.browser.update(&self.wf.last_row_db, &samples, decode, self.s.psk_kind(), self.s.psk_speed, std::time::Instant::now());
+        }
 
         let tx_busy = !self.audio.tx.lock().unwrap().is_empty();
         if self.transmitting && !tx_busy {
@@ -1403,6 +1417,7 @@ impl eframe::App for App {
                             ui.checkbox(&mut sec.station, "Station");
                             ui.checkbox(&mut sec.audio, "Audio");
                             ui.checkbox(&mut sec.macros, "Macros");
+                            ui.checkbox(&mut sec.signals, "Signal list");
                         });
                         if ui.button("Mode settings…").clicked() {
                             self.settings_open = true;
@@ -2030,6 +2045,7 @@ if self.s.sections.macros {
                     ui.checkbox(&mut sec.station, "Station");
                     ui.checkbox(&mut sec.audio, "Audio");
                     ui.checkbox(&mut sec.macros, "Macros");
+                            ui.checkbox(&mut sec.signals, "Signal list");
                 }
             });
             self.settings_open = open;
@@ -2128,6 +2144,10 @@ if self.s.sections.macros {
                     ui.label(job);
                 });
             });
+            if self.s.sections.signals {
+                ui.add_space(6.0);
+                self.signal_list(ui);
+            }
             ui.add_space(10.0);
             self.waterfall_widget(ui);
         });
@@ -2135,6 +2155,41 @@ if self.s.sections.macros {
 }
 
 impl App {
+    /// Carriers on the waterfall: click one to tune to it. In the PSK modes each shows what it is sending.
+    fn signal_list(&mut self, ui: &mut egui::Ui) {
+        let psk = self.s.mode == Mode::Psk31;
+        let rows: Vec<(f32, f32, String)> = if psk {
+            self.browser.chans.iter().map(|c| (c.freq(), c.snr, c.tail(90))).collect()
+        } else {
+            self.browser.scanner.peaks(10).into_iter().map(|p| (p.hz, p.snr, String::new())).collect()
+        };
+        let mut tune = None;
+        egui::Frame::none().fill(CARD).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if psk { "Signals (decoding each carrier; click to tune)" } else { "Signals (click to tune)" };
+            ui.label(RichText::new(title).small().color(Color32::GRAY));
+            if rows.is_empty() {
+                ui.label(RichText::new("No signals above the noise").small().weak());
+                return;
+            }
+            egui::ScrollArea::vertical().max_height(112.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (hz, snr, text) in &rows {
+                    let here = (hz - self.s.freq).abs() < 12.0;
+                    let line = format!("{:>5.0} Hz  {:>+3.0} dB  {}", hz, snr, text);
+                    let col = if here { ACCENT } else { RX_TEXT };
+                    let r = ui.add(egui::Label::new(RichText::new(line).monospace().size(13.0).color(col)).sense(Sense::click()));
+                    if r.clicked() {
+                        tune = Some(*hz);
+                    }
+                    r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
+        });
+        if let Some(hz) = tune {
+            self.set_freq(hz);
+        }
+    }
+
     fn waterfall_widget(&mut self, ui: &mut egui::Ui) {
         if self.tex.is_none() || self.wf.dirty {
             let img = self.wf.image();

@@ -63,6 +63,10 @@ fill in your details. **Abort** stops a transmission.
 **Keep the TX level low.** The audio level (Audio card) should barely move the ALC. Overdriving a digital signal
 splatters across the band. Test with a dummy load first.
 
+## Signal list
+
+Between the text window and the waterfall, the **Signal list** shows every carrier it can see, with its audio frequency and how far it is above the noise. Click one to tune to it. In the PSK modes DigiRS also decodes **each carrier at the same time** and shows the latest text from every one, so you can read the whole band segment and pick a conversation. Hide the list from **Panels**.
+
 ## Split: separate receive and transmit frequency
 
 Left-click the waterfall to tune the receiver (the transmitter follows). To answer a station while listening elsewhere, tick **Split** in the bottom bar and **right-click** the waterfall where you want to transmit. A red **TX** marker and a red TX frequency in the top bar show where you will transmit. **TX = RX** puts them back together. Switching mode starts the new mode unsplit.
