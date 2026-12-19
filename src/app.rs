@@ -203,6 +203,36 @@ fn save_wav(data: &[f32]) -> String {
     }
 }
 
+/// Current UTC as (year, month, day, hour, minute, second).
+fn utc_now() -> (i64, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // civil-from-days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+}
+
+/// Does this word look like an amateur callsign (e.g. W1AW, K1ABC, G3XYZ/P, 9A1AA)?
+fn looks_like_call(w: &str) -> bool {
+    let core = w.split('/').max_by_key(|p| p.len()).unwrap_or(w);
+    let n = core.len();
+    if !(3..=7).contains(&n) || !core.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let b = core.as_bytes();
+    // letters/digits prefix, a digit, then 1-3 letters at the end
+    let tail = b.iter().rev().take_while(|c| c.is_ascii_alphabetic()).count();
+    (1..=3).contains(&tail) && n > tail && b[n - tail - 1].is_ascii_digit() && b[..n - tail - 1].iter().any(|c| c.is_ascii_alphabetic() || n - tail - 1 > 0)
+}
+
 fn dirs_dir() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -925,6 +955,31 @@ impl App {
             .replace("{CALL}", &self.s.his_call.to_uppercase())
             .replace("{MYNAME}", &self.s.my_name)
             .replace("{MYQTH}", &self.s.my_qth)
+            .replace("{UTC}", &{
+                let (_, _, _, h, mi, _) = utc_now();
+                format!("{h:02}{mi:02}Z")
+            })
+            .replace("{DATE}", &{
+                let (y, m, d, ..) = utc_now();
+                format!("{y:04}-{m:02}-{d:02}")
+            })
+            .replace("{FREQ}", &match self.rig.as_ref().and_then(|r| r.status().freq_hz) {
+                Some(f) => format!("{:.3} MHz", (f as f64 + self.s.freq as f64) / 1e6),
+                None => format!("{:.0} Hz", self.s.freq),
+            })
+    }
+
+    /// The most recent callsign-looking word in the received text (not our own).
+    fn last_heard_call(&self) -> Option<String> {
+        let mine = self.s.my_call.to_uppercase();
+        let rx: String = self.log.iter().filter(|(k, _)| *k == Kind::Rx).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ");
+        // a word still arriving (no space after it yet) may be cut short, so skip it
+        let words = if rx.ends_with(|c: char| c.is_whitespace()) { rx.as_str() } else { rx.rsplit_once(|c: char| c.is_whitespace()).map(|x| x.0).unwrap_or("") };
+        words
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '/'))
+            .rev()
+            .map(|w| w.to_uppercase())
+            .find(|w| w != &mine && looks_like_call(w))
     }
 
     fn start_rig(&mut self) {
@@ -1052,6 +1107,22 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.persist_settings(frame);
+        // F1..F12 send macros 1..12, Esc aborts a transmission
+        {
+            const FK: [egui::Key; 12] = [
+                egui::Key::F1, egui::Key::F2, egui::Key::F3, egui::Key::F4, egui::Key::F5, egui::Key::F6,
+                egui::Key::F7, egui::Key::F8, egui::Key::F9, egui::Key::F10, egui::Key::F11, egui::Key::F12,
+            ];
+            let pressed = ctx.input(|i| FK.iter().position(|k| i.key_pressed(*k)));
+            if let Some(n) = pressed {
+                if let Some((_, t)) = self.s.macros.get(n).cloned() {
+                    self.start_tx(&t);
+                }
+            }
+            if self.transmitting && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.audio.tx.lock().unwrap().clear();
+            }
+        }
         self.process_audio();
         ctx.request_repaint_after(Duration::from_millis(30));
 
@@ -1161,6 +1232,9 @@ impl eframe::App for App {
                     let col = if self.level > 0.9 { TX_RED } else { ACCENT };
                     ui.painter().rect_filled(Rect::from_min_size(r.min, egui::vec2(w, r.height())), 5.0, col);
                     ui.label(RichText::new("IN").small().color(Color32::GRAY));
+                    ui.add_space(14.0);
+                    let (_, _, _, h, mi, sec) = utc_now();
+                    ui.label(RichText::new(format!("{h:02}:{mi:02}:{sec:02} UTC")).monospace().size(15.0).color(Color32::GRAY));
                 });
             });
             ui.add_space(4.0);
@@ -1517,6 +1591,18 @@ if self.s.sections.station {
                                 ui.end_row();
                             }
                         });
+                        ui.horizontal(|ui| {
+                            let heard = self.last_heard_call();
+                            let label = match &heard {
+                                Some(c) => format!("Use {c} from RX"),
+                                None => "No call heard yet".to_string(),
+                            };
+                            if ui.add_enabled(heard.is_some(), egui::Button::new(label)).clicked() {
+                                if let Some(c) = heard {
+                                    self.s.his_call = c;
+                                }
+                            }
+                        });
                     });
 
 }
@@ -1605,11 +1691,24 @@ if self.s.sections.receive {
 }
 if self.s.sections.macros {
                     egui::CollapsingHeader::new("Macros").show(ui, |ui| {
-                        ui.label(RichText::new("{MYCALL} {CALL} {MYNAME} {MYQTH}").small().weak());
-                        for (label, text) in self.s.macros.iter_mut() {
-                            ui.add(egui::TextEdit::singleline(label).desired_width(80.0));
+                        ui.label(RichText::new("{MYCALL} {CALL} {MYNAME} {MYQTH} {UTC} {DATE} {FREQ}  -  F1..F12 send the first twelve").small().weak());
+                        let mut del = None;
+                        for (i, (label, text)) in self.s.macros.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("F{}", i + 1)).small().weak());
+                                ui.add(egui::TextEdit::singleline(label).desired_width(80.0));
+                                if ui.small_button("Delete").clicked() {
+                                    del = Some(i);
+                                }
+                            });
                             ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(f32::INFINITY));
                             ui.add_space(4.0);
+                        }
+                        if let Some(i) = del {
+                            self.s.macros.remove(i);
+                        }
+                        if ui.button("Add macro").clicked() {
+                            self.s.macros.push(("New".into(), String::new()));
                         }
                     });
 }
@@ -1658,8 +1757,13 @@ if self.s.sections.macros {
         egui::TopBottomPanel::bottom("tx").frame(egui::Frame::none().fill(PANEL).inner_margin(12.0)).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let macros = self.s.macros.clone();
-                for (label, text) in macros {
-                    if ui.add(egui::Button::new(RichText::new(&label).size(14.0)).min_size(egui::vec2(64.0, 28.0))).clicked() {
+                for (n, (label, text)) in macros.into_iter().enumerate() {
+                    let hint = if n < 12 { format!("F{}", n + 1) } else { String::new() };
+                    let b = ui.add(egui::Button::new(RichText::new(&label).size(14.0)).min_size(egui::vec2(64.0, 28.0)));
+                    if !hint.is_empty() {
+                        b.clone().on_hover_text(format!("{hint}  -  {}", self.expand(&text).trim()));
+                    }
+                    if b.clicked() {
                         self.start_tx(&text);
                     }
                 }
@@ -1688,6 +1792,15 @@ if self.s.sections.macros {
                 }
                 if ui.button("Clear RX").clicked() {
                     self.log.clear();
+                }
+                if ui.button("Save text").on_hover_text("Write the RX/TX window to a text file in your user folder").clicked() {
+                    let body: String = self.log.iter().map(|(k, t)| if *k == Kind::Rx { t.clone() } else { format!("[TX] {t}") }).collect();
+                    let name = format!("digirs-text-{}.txt", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                    let path = dirs_dir().join(name);
+                    self.notice = Some(match std::fs::write(&path, body) {
+                        Ok(()) => format!("Saved {}", path.display()),
+                        Err(e) => format!("Could not save: {e}"),
+                    });
                 }
                 if let Some(n) = &self.notice {
                     ui.colored_label(TX_RED, n);
@@ -1962,4 +2075,25 @@ fn setup_style(ctx: &egui::Context) {
             f.size *= 1.08;
         }
     });
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn callsign_detection() {
+        for c in ["W1AW", "K1ABC", "G3XYZ", "9A1AA", "VE3XYZ/P", "DL1ABC", "JA1YPA"] {
+            assert!(looks_like_call(c), "{c}");
+        }
+        for c in ["HELLO", "CQ", "DE", "599", "THE", "73", "2024", "A1", "ABCDEFGH"] {
+            assert!(!looks_like_call(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn utc_is_sane() {
+        let (y, m, d, h, mi, s) = utc_now();
+        assert!(y >= 2024 && (1..=12).contains(&m) && (1..=31).contains(&d) && h < 24 && mi < 60 && s < 60);
+    }
 }
