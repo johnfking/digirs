@@ -3,6 +3,7 @@
 //! The scanner smooths the waterfall's power spectrum and picks out peaks that stand well above the noise floor.
 //! Each peak gets its own PSK demodulator, so you can read every conversation in the passband and click one to tune.
 
+use crate::cw;
 use crate::psk31::{self, Demodulator};
 use crate::waterfall::{BINS, FFT_N, MAX_HZ};
 use std::time::{Duration, Instant};
@@ -10,9 +11,30 @@ use std::time::{Duration, Instant};
 const BIN_HZ: f32 = crate::dsp::RATE / FFT_N as f32;
 const MAX_CHANNELS: usize = 8;
 const MIN_SNR_DB: f32 = 9.0;
-/// a signal must be the strongest within this many bins either side (about 31 Hz) to count as its own carrier
-const GUARD_BINS: usize = 8;
 const KEEP_TEXT: usize = 600;
+
+/// What to run on each carrier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decode {
+    /// list the carriers only
+    Off,
+    /// PSK family: (kind, speed)
+    Psk(u8, u32),
+    /// CW at roughly this many words per minute to start with
+    Cw(u32),
+}
+
+impl Decode {
+    /// (bins either side a carrier must be the strongest in, Hz inside which two peaks are one signal)
+    fn spacing(self) -> (usize, f32) {
+        match self {
+            // a PSK31 signal is about 60 Hz wide and an idling carrier shows two lobes
+            Decode::Psk(..) | Decode::Off => (8, 40.0),
+            // CW signals are narrow and sit close together
+            Decode::Cw(_) => (3, 20.0),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Peak {
@@ -53,24 +75,25 @@ impl Scanner {
     }
 
     /// Strongest carriers first.
-    pub fn peaks(&self, max: usize) -> Vec<Peak> {
+    pub fn peaks(&self, max: usize, how: Decode) -> Vec<Peak> {
+        let (guard, merge_hz) = how.spacing();
         let floor = self.noise_floor();
         let lo = (250.0 / BIN_HZ) as usize;
         let hi = ((MAX_HZ - 150.0) / BIN_HZ) as usize;
         let mut out = vec![];
-        for i in lo.max(GUARD_BINS)..hi.min(BINS - GUARD_BINS) {
+        for i in lo.max(guard.max(6))..hi.min(BINS - guard.max(6)) {
             let v = self.avg[i];
             if v - floor < MIN_SNR_DB {
                 continue;
             }
-            let is_max = (i - GUARD_BINS..=i + GUARD_BINS).all(|j| j == i || self.avg[j] < v || (self.avg[j] == v && j > i));
+            let is_max = (i - guard..=i + guard).all(|j| j == i || self.avg[j] < v || (self.avg[j] == v && j > i));
             if !is_max {
                 continue;
             }
             // Power-weighted centre of the signal. A PSK carrier idling shows two lobes either side of its true
             // frequency, so the loudest bin alone can be 15 Hz off; the centroid lands on the carrier.
             let (mut sw, mut sx) = (0.0f32, 0.0f32);
-            for j in i - 6..=i + 6 {
+            for j in i - guard.min(6)..=i + guard.min(6) {
                 if self.avg[j] - floor > 3.0 {
                     let w = 10f32.powf((self.avg[j] - floor) / 10.0);
                     sw += w;
@@ -87,7 +110,7 @@ impl Scanner {
         let mut last_hz = f32::MIN;
         for p in &out {
             let w = 10f32.powf(p.snr / 10.0);
-            if p.hz - last_hz < 40.0 && !merged.is_empty() {
+            if p.hz - last_hz < merge_hz && !merged.is_empty() {
                 let m = merged.last_mut().unwrap();
                 m.0 += w * p.hz;
                 m.1 += w;
@@ -98,10 +121,41 @@ impl Scanner {
             last_hz = p.hz;
         }
         out = merged.into_iter().map(|(a, w, snr)| Peak { hz: a / w, snr }).collect();
+        if matches!(how, Decode::Cw(_)) {
+            // A strong keyed carrier throws key-click sidebands for 100 Hz either side. Anything that far below a
+            // near neighbour is its skirt, and so is anything 24 dB down within 500 Hz: not a station.
+            let all = out.clone();
+            out.retain(|p| {
+                !all.iter().any(|q| {
+                    let d = (q.hz - p.hz).abs();
+                    (q.snr > p.snr + 12.0 && d < 150.0) || (q.snr > p.snr + 24.0 && d < 500.0)
+                })
+            });
+        }
         out.sort_by(|a, b| b.snr.partial_cmp(&a.snr).unwrap());
         out.truncate(max);
         out.sort_by(|a, b| a.hz.partial_cmp(&b.hz).unwrap());
         out
+    }
+}
+
+enum Demod {
+    Psk(Demodulator),
+    Cw(cw::Demodulator),
+}
+
+impl Demod {
+    fn process(&mut self, samples: &[f32], out: &mut String) {
+        match self {
+            Demod::Psk(d) => d.process(samples, out),
+            Demod::Cw(d) => d.process(samples, out),
+        }
+    }
+    fn set_freq(&mut self, f: f32) {
+        match self {
+            Demod::Psk(d) => d.set_freq(f),
+            Demod::Cw(d) => d.set_freq(f),
+        }
     }
 }
 
@@ -111,7 +165,7 @@ pub struct Channel {
     /// strongest level seen lately: a fading signal must not drag the decoder onto its skirts
     best: f32,
     pub text: String,
-    demod: Demodulator,
+    demod: Demod,
     /// frequency the demodulator is currently set to
     tuned: f32,
     seen: Instant,
@@ -120,7 +174,18 @@ pub struct Channel {
 impl Channel {
     /// Best estimate of the carrier: where the decoder is set plus what its AFC has locked onto.
     pub fn freq(&self) -> f32 {
-        self.tuned + self.demod.afc_offset()
+        match &self.demod {
+            Demod::Psk(d) => self.tuned + d.afc_offset(),
+            Demod::Cw(_) => self.tuned,
+        }
+    }
+
+    /// Estimated sending speed, for CW channels.
+    pub fn wpm(&self) -> Option<f32> {
+        match &self.demod {
+            Demod::Cw(d) => Some(d.wpm_est),
+            _ => None,
+        }
     }
 
     /// The last `n` characters, with line breaks shown as spaces.
@@ -133,8 +198,8 @@ impl Channel {
 pub struct Browser {
     pub scanner: Scanner,
     pub chans: Vec<Channel>,
-    /// (kind, speed) the channels were built for
-    cfg: (u8, u32),
+    /// what the channels were built for
+    cfg: Decode,
     since_scan: usize,
     /// peaks seen in consecutive scans, not yet steady enough to start a decoder on: (Hz, scans)
     cands: Vec<(f32, u32)>,
@@ -142,21 +207,21 @@ pub struct Browser {
 
 impl Browser {
     pub fn new() -> Self {
-        Self { scanner: Scanner::new(), chans: vec![], cfg: (0, 1), since_scan: 0, cands: vec![] }
-    }
-
-    pub fn clear(&mut self) {
-        self.chans.clear();
+        Self { scanner: Scanner::new(), chans: vec![], cfg: Decode::Off, since_scan: 0, cands: vec![] }
     }
 
     /// Call every frame with the newest waterfall row and the audio that produced it.
-    /// `decode` turns the per-signal PSK decoders on (they cost a little CPU).
-    pub fn update(&mut self, row_db: &[f32], samples: &[f32], decode: bool, kind: u8, speed: u32, now: Instant) {
+    /// `how` chooses the per-signal decoder (they cost a little CPU), or `Off` to only list the carriers.
+    pub fn update(&mut self, row_db: &[f32], samples: &[f32], how: Decode, now: Instant) {
         self.scanner.feed(row_db);
-        if self.cfg != (kind, speed) {
-            self.cfg = (kind, speed);
+        let decode = how != Decode::Off;
+        if self.cfg != how {
+            self.cfg = how;
             self.chans.clear();
+            self.cands.clear();
         }
+        let (_, merge_hz) = how.spacing();
+        let reach = merge_hz * 0.75; // a peak this close to a decoder belongs to it
         // channels see all of the audio
         if decode {
             for c in &mut self.chans {
@@ -177,16 +242,16 @@ impl Browser {
             return;
         }
         self.since_scan = 0;
-        let peaks = self.scanner.peaks(MAX_CHANNELS);
+        let peaks = self.scanner.peaks(MAX_CHANNELS, how);
         let mut next: Vec<(f32, u32)> = vec![];
         for p in &peaks {
-            if let Some(c) = self.chans.iter_mut().find(|c| (c.hz - p.hz).abs() < 30.0) {
+            if let Some(c) = self.chans.iter_mut().find(|c| (c.hz - p.hz).abs() < reach) {
                 c.snr = p.snr;
                 c.seen = now;
                 c.best = (c.best * 0.995).max(p.snr);
                 if p.snr > c.best - 10.0 {
                     c.hz += 0.3 * (p.hz - c.hz);
-                    if (c.hz - c.tuned).abs() > 3.0 {
+                    if (c.hz - c.tuned).abs() > if matches!(how, Decode::Cw(_)) { 2.0 } else { 3.0 } {
                         c.tuned = c.hz.round();
                         c.demod.set_freq(c.tuned);
                     }
@@ -197,7 +262,12 @@ impl Browser {
             let n = self.cands.iter().find(|(f, _)| (f - p.hz).abs() < 5.0).map(|c| c.1 + 1).unwrap_or(1);
             if n >= 5 && decode && self.chans.len() < MAX_CHANNELS {
                 let f = p.hz.round();
-                self.chans.push(Channel { hz: p.hz, snr: p.snr, best: p.snr, text: String::new(), demod: psk31::make_demod(kind, speed, f), tuned: f, seen: now });
+                let demod = match how {
+                    Decode::Psk(kind, speed) => Demod::Psk(psk31::make_demod(kind, speed, f)),
+                    Decode::Cw(wpm) => Demod::Cw(cw::Demodulator::new(wpm, f)),
+                    Decode::Off => unreachable!(),
+                };
+                self.chans.push(Channel { hz: p.hz, snr: p.snr, best: p.snr, text: String::new(), demod, tuned: f, seen: now });
             } else {
                 next.push((p.hz, n));
             }
@@ -207,7 +277,7 @@ impl Browser {
         self.chans.sort_by(|a, b| a.hz.partial_cmp(&b.hz).unwrap());
         let mut i = 1;
         while i < self.chans.len() {
-            if self.chans[i].hz - self.chans[i - 1].hz < 30.0 {
+            if self.chans[i].hz - self.chans[i - 1].hz < reach {
                 let drop = if self.chans[i].snr > self.chans[i - 1].snr { i - 1 } else { i };
                 self.chans.remove(drop);
             } else {
@@ -235,14 +305,14 @@ mod tests {
     }
 
     /// Run audio through a real waterfall and the browser, in chunks like the app does.
-    fn run(audio: &[f32], kind: u8, speed: u32) -> Browser {
+    fn run(audio: &[f32], how: Decode) -> Browser {
         let mut wf = Waterfall::new();
         let mut b = Browser::new();
         let mut t = Instant::now();
         for chunk in audio.chunks(240) {
             wf.feed(chunk, -100.0, -30.0);
             t += Duration::from_millis(30);
-            b.update(&wf.last_row_db, chunk, true, kind, speed, t);
+            b.update(&wf.last_row_db, chunk, how, t);
         }
         b
     }
@@ -257,8 +327,8 @@ mod tests {
                 *s += a * (crate::dsp::TAU * f * i as f32 / RATE).sin();
             }
         }
-        let b = run(&x, 0, 1);
-        let peaks = b.scanner.peaks(8);
+        let b = run(&x, Decode::Psk(0, 1));
+        let peaks = b.scanner.peaks(8, Decode::Psk(0, 1));
         assert_eq!(peaks.len(), 3, "{peaks:?}");
         for (p, want) in peaks.iter().zip([900.0, 1500.0, 2100.0]) {
             assert!((p.hz - want).abs() < 3.0, "{p:?} vs {want}");
@@ -270,8 +340,8 @@ mod tests {
     fn nothing_on_pure_noise() {
         let mut seed = 9;
         let x = noise(8000 * 10, 0.05, &mut seed);
-        let b = run(&x, 0, 1);
-        assert!(b.scanner.peaks(8).is_empty());
+        let b = run(&x, Decode::Psk(0, 1));
+        assert!(b.scanner.peaks(8, Decode::Psk(0, 1)).is_empty());
         assert!(b.chans.is_empty());
     }
 
@@ -283,10 +353,26 @@ mod tests {
         let n = a.len().max(c.len()) + 16000;
         let noise = noise(n, 0.01, &mut seed);
         let x: Vec<f32> = (0..n).map(|i| noise[i] + a.get(i).copied().unwrap_or(0.0) + c.get(i).copied().unwrap_or(0.0)).collect();
-        let b = run(&x[..8000 * 22], 0, 1);
+        let b = run(&x[..8000 * 22], Decode::Psk(0, 1));
         let find = |hz: f32| b.chans.iter().find(|c| (c.hz - hz).abs() < 10.0).unwrap_or_else(|| panic!("no channel near {hz}: {:?}", b.chans.iter().map(|c| c.hz).collect::<Vec<_>>()));
         assert!(find(1000.0).text.contains("DE W1AW"), "got {:?}", find(1000.0).text);
         assert!(find(1650.0).text.contains("DE K1ABC"), "got {:?}", find(1650.0).text);
+    }
+
+    #[test]
+    fn decodes_two_cw_signals_at_once() {
+        let mut seed = 21;
+        let a = cw::Modulator::new(18, 700.0).transmit_text(&"CQ CQ DE W1AW W1AW K ".repeat(5), 0.2);
+        let c = cw::Modulator::new(25, 900.0).transmit_text(&"TEST DE K1ABC K1ABC ".repeat(6), 0.2);
+        let n = a.len().max(c.len()) + 8000;
+        let noise = noise(n, 0.01, &mut seed);
+        let x: Vec<f32> = (0..n).map(|i| noise[i] + a.get(i).copied().unwrap_or(0.0) + c.get(i).copied().unwrap_or(0.0)).collect();
+        let cut = (x.len() as f32 * 0.9) as usize;
+        let b = run(&x[..cut], Decode::Cw(20));
+        let find = |hz: f32| b.chans.iter().find(|c| (c.hz - hz).abs() < 10.0).unwrap_or_else(|| panic!("no channel near {hz}: {:?}", b.chans.iter().map(|c| c.hz).collect::<Vec<_>>()));
+        assert!(find(700.0).text.contains("W1AW"), "got {:?}", find(700.0).text);
+        assert!(find(900.0).text.contains("K1ABC"), "got {:?}", find(900.0).text);
+        assert!(find(900.0).wpm().is_some());
     }
 
     #[test]
@@ -296,11 +382,41 @@ mod tests {
         for (i, s) in x.iter_mut().enumerate() {
             *s += 0.1 * (crate::dsp::TAU * 1200.0 * i as f32 / RATE).sin();
         }
-        let mut b = run(&x, 0, 1);
+        let mut b = run(&x, Decode::Psk(0, 1));
         assert!(!b.chans.is_empty());
         let row = vec![-120.0; BINS];
-        b.update(&row, &[], true, 0, 2, Instant::now());
+        b.update(&row, &[], Decode::Psk(0, 2), Instant::now());
         assert!(b.chans.is_empty());
     }
 }
 
+
+#[cfg(test)]
+mod wavcheck {
+    use super::*;
+    use crate::waterfall::Waterfall;
+
+    /// `DIGIRS_WAV=path DIGIRS_HOW=cw|psk cargo test browser::wavcheck -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wav_file() {
+        let Ok(path) = std::env::var("DIGIRS_WAV") else { return };
+        let b = std::fs::read(path).unwrap();
+        let x: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        let how = if std::env::var("DIGIRS_HOW").as_deref() == Ok("psk") { Decode::Psk(0, 1) } else { Decode::Cw(20) };
+        let mut wf = Waterfall::new();
+        let mut br = Browser::new();
+        let mut t = Instant::now();
+        for (n, chunk) in x.chunks(240).enumerate() {
+            wf.feed(chunk, -100.0, -30.0);
+            t += Duration::from_millis(30);
+            br.update(&wf.last_row_db, chunk, how, t);
+            if n % 200 == 0 {
+                eprintln!("{:>5.1}s  {:?}", n as f32 * 0.03, br.chans.iter().map(|c| (c.hz as i32, c.snr as i32)).collect::<Vec<_>>());
+            }
+        }
+        for c in &br.chans {
+            eprintln!("--- {:.0} Hz  {:.0} dB  {:?} wpm\n{}", c.freq(), c.snr, c.wpm(), c.text);
+        }
+    }
+}

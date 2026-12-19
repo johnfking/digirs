@@ -1,4 +1,4 @@
-use crate::browser::Browser;
+use crate::browser::{Browser, Decode};
 use crate::audio::{self, Audio};
 use crate::cw;
 use crate::dominoex;
@@ -1192,11 +1192,16 @@ impl App {
         self.wf.feed(&samples, floor, ceil);
         {
             // list the carriers on the waterfall; in the PSK modes also decode each one
-            let decode = self.s.sections.signals && self.s.mode == Mode::Psk31 && !self.transmitting;
-            if !decode {
-                self.browser.clear();
-            }
-            self.browser.update(&self.wf.last_row_db, &samples, decode, self.s.psk_kind(), self.s.psk_speed, std::time::Instant::now());
+            let how = if !self.s.sections.signals || self.transmitting {
+                Decode::Off
+            } else {
+                match self.s.mode {
+                    Mode::Psk31 => Decode::Psk(self.s.psk_kind(), self.s.psk_speed),
+                    Mode::Cw => Decode::Cw(self.s.cw_wpm),
+                    _ => Decode::Off,
+                }
+            };
+            self.browser.update(&self.wf.last_row_db, &samples, how, std::time::Instant::now());
         }
 
         let tx_busy = !self.audio.tx.lock().unwrap().is_empty();
@@ -2157,11 +2162,18 @@ if self.s.sections.macros {
 impl App {
     /// Carriers on the waterfall: click one to tune to it. In the PSK modes each shows what it is sending.
     fn signal_list(&mut self, ui: &mut egui::Ui) {
-        let psk = self.s.mode == Mode::Psk31;
+        let psk = matches!(self.s.mode, Mode::Psk31 | Mode::Cw);
         let rows: Vec<(f32, f32, String)> = if psk {
-            self.browser.chans.iter().map(|c| (c.freq(), c.snr, c.tail(90))).collect()
+            self.browser
+                .chans
+                .iter()
+                .map(|c| {
+                    let wpm = c.wpm().map(|w| format!("{:>2.0} wpm  ", w)).unwrap_or_default();
+                    (c.freq(), c.snr, format!("{wpm}{}", c.tail(90)))
+                })
+                .collect()
         } else {
-            self.browser.scanner.peaks(10).into_iter().map(|p| (p.hz, p.snr, String::new())).collect()
+            self.browser.scanner.peaks(10, Decode::Off).into_iter().map(|p| (p.hz, p.snr, String::new())).collect()
         };
         let mut tune = None;
         egui::Frame::none().fill(CARD).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
