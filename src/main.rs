@@ -18,6 +18,7 @@ mod netaudio;
 mod olivia;
 mod packet;
 mod psk31;
+mod qsolog;
 mod rig;
 mod rtty;
 mod thor;

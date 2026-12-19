@@ -11,6 +11,7 @@ use crate::thor;
 use crate::throb;
 use crate::psk31;
 use crate::rig::{self, Method, Rig, RigCfg};
+use crate::qsolog::{self, Logbook, Qso};
 use crate::rtty;
 use crate::waterfall::{self, Waterfall, BINS, MAX_HZ};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions};
@@ -451,6 +452,12 @@ pub struct App {
     ifkp: ifkp::Demodulator,
     fsq: fsq::Demodulator,
     settings_open: bool,
+    logbook: Logbook,
+    /// the Log QSO dialog, while it is open
+    qso_draft: Option<Qso>,
+    log_open: bool,
+    /// screenshot helper: open the Log QSO dialog once (`--demo --log-dialog`)
+    shot_log_dialog: bool,
     settings_tab: usize,
     rf_edit: Held,
     tune_edit: Held,
@@ -551,6 +558,10 @@ impl App {
             ifkp: ifkp::Demodulator::new(s.freq),
             fsq: fsq::Demodulator::new(s.fsq, s.freq),
             settings_open: demo && std::env::args().any(|a| a == "--settings-window"),
+            logbook: Logbook::open(if demo { None } else { Some(dirs_dir().join("digirs-log.adi")) }),
+            qso_draft: None,
+            log_open: false,
+            shot_log_dialog: demo && std::env::args().any(|a| a == "--log-dialog"),
             settings_tab: 0,
             rf_edit: None,
             tune_edit: None,
@@ -969,6 +980,79 @@ impl App {
             })
     }
 
+    /// ADIF (MODE, SUBMODE) for the current mode, plus DigiRS's own name for it.
+    fn adif_mode(&self) -> (String, String, String) {
+        let squash = |n: &str| n.replace(' ', "").to_uppercase();
+        let app = self.mode_label(self.s.mode);
+        let (mode, sub): (&str, String) = match self.s.mode {
+            Mode::Psk31 => {
+                let n = psk31::kind_name(self.s.psk_kind(), self.s.psk_speed);
+                ("PSK", n.strip_prefix('B').map(|x| x.to_string()).unwrap_or(n))
+            }
+            Mode::Rtty => ("RTTY", String::new()),
+            Mode::Cw => ("CW", String::new()),
+            Mode::Olivia => {
+                let c = self.s.olivia;
+                let n = format!("OLIVIA {}/{}", c.tones, c.bandwidth);
+                const OK: [&str; 7] = ["OLIVIA 4/125", "OLIVIA 4/250", "OLIVIA 8/250", "OLIVIA 8/500", "OLIVIA 16/500", "OLIVIA 16/1000", "OLIVIA 32/1000"];
+                ("OLIVIA", if OK.contains(&n.as_str()) { n } else { String::new() })
+            }
+            Mode::Contestia => ("CONTESTI", String::new()),
+            Mode::Mfsk => ("MFSK", self.s.mfsk.spec().name.to_string()),
+            Mode::Domino => {
+                let n = self.s.domino.spec().name;
+                ("DOMINO", if n.ends_with("Micro") { "DOM-M".to_string() } else { format!("DOM{}", n.rsplit(' ').next().unwrap_or("")) })
+            }
+            Mode::Thor => {
+                let n = self.s.thor.spec().name;
+                ("THOR", if n.ends_with("Micro") { "THOR-M".to_string() } else { squash(n) })
+            }
+            Mode::Throb => {
+                let n = self.s.throb.spec().name;
+                ("THRB", if n.starts_with("ThrobX") { format!("THRBX{}", n.rsplit(' ').next().unwrap_or("")) } else { squash(n) })
+            }
+            Mode::Navtex => ("TOR", "NAVTEX".to_string()),
+            Mode::Packet => ("PKT", String::new()),
+            Mode::Fsq => ("MFSK", "FSQCALL".to_string()),
+            Mode::Ifkp => ("MFSK", String::new()),
+        };
+        (mode.to_string(), sub, app)
+    }
+
+    /// Fill a new QSO from what the app already knows.
+    fn new_qso_draft(&self) -> Qso {
+        let (y, mo, d, h, mi, sec) = utc_now();
+        let (mode, submode, app_mode) = self.adif_mode();
+        // Dial frequency plus the audio offset (minus it on lower sideband), when a radio is connected.
+        let rf_hz = self.rig.as_ref().and_then(|r| {
+            let st = r.status();
+            let dial = st.freq_hz? as f64;
+            let lsb = st.flex.as_ref().and_then(|f| f.main_slice().map(|sl| sl.mode.to_uppercase().contains("DIGL") || sl.mode.to_uppercase() == "LSB")).unwrap_or(false);
+            Some(if lsb { dial - self.s.freq as f64 } else { dial + self.s.freq as f64 })
+        });
+        let (freq_mhz, band) = match rf_hz {
+            Some(f) => (format!("{:.6}", f / 1e6), qsolog::band_for(f / 1e6).to_string()),
+            None => (String::new(), String::new()),
+        };
+        let rst = "599";
+        Qso {
+            date: format!("{y:04}{mo:02}{d:02}"),
+            time_on: format!("{h:02}{mi:02}{sec:02}"),
+            call: self.s.his_call.trim().to_uppercase(),
+            freq_mhz,
+            band,
+            mode,
+            submode,
+            app_mode,
+            rst_sent: rst.into(),
+            rst_rcvd: rst.into(),
+            name: String::new(),
+            qth: String::new(),
+            comment: String::new(),
+            station_call: self.s.my_call.trim().to_uppercase(),
+        }
+    }
+
     /// The most recent callsign-looking word in the received text (not our own).
     fn last_heard_call(&self) -> Option<String> {
         let mine = self.s.my_call.to_uppercase();
@@ -1107,6 +1191,9 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.persist_settings(frame);
+        if std::mem::take(&mut self.shot_log_dialog) {
+            self.qso_draft = Some(self.new_qso_draft());
+        }
         // F1..F12 send macros 1..12, Esc aborts a transmission
         {
             const FK: [egui::Key; 12] = [
@@ -1118,6 +1205,9 @@ impl eframe::App for App {
                 if let Some((_, t)) = self.s.macros.get(n).cloned() {
                     self.start_tx(&t);
                 }
+            }
+            if self.qso_draft.is_none() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L)) {
+                self.qso_draft = Some(self.new_qso_draft());
             }
             if self.transmitting && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.audio.tx.lock().unwrap().clear();
@@ -1603,6 +1693,23 @@ if self.s.sections.station {
                                 }
                             }
                         });
+                        let prev = self.logbook.worked(&self.s.his_call);
+                        if let Some(last) = prev.last() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Worked before: {} QSO{}, last {}-{}-{} {} {}",
+                                    prev.len(),
+                                    if prev.len() == 1 { "" } else { "s" },
+                                    &last.date.get(0..4).unwrap_or(""),
+                                    &last.date.get(4..6).unwrap_or(""),
+                                    &last.date.get(6..8).unwrap_or(""),
+                                    last.band,
+                                    if last.submode.is_empty() { &last.mode } else { &last.submode },
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(240, 190, 70)),
+                            );
+                        }
                     });
 
 }
@@ -1715,6 +1822,135 @@ if self.s.sections.macros {
                 });
             });
 
+        // ------------------------------------------------------- Log QSO dialog
+        if self.qso_draft.is_some() {
+            let mut open = true;
+            let mut save = false;
+            let mut cancel = false;
+            egui::Window::new("Log QSO").open(&mut open).collapsible(false).resizable(false).default_width(380.0).show(ctx, |ui| {
+                let prev = self.qso_draft.as_ref().map(|q| self.logbook.worked(&q.call).len()).unwrap_or(0);
+                if let Some(q) = self.qso_draft.as_mut() {
+                    egui::Grid::new("qso_form").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                        ui.label("Call");
+                        ui.add(egui::TextEdit::singleline(&mut q.call).desired_width(160.0));
+                        ui.end_row();
+                        ui.label("Date (UTC)");
+                        ui.add(egui::TextEdit::singleline(&mut q.date).desired_width(100.0).hint_text("YYYYMMDD"));
+                        ui.end_row();
+                        ui.label("Time on (UTC)");
+                        ui.add(egui::TextEdit::singleline(&mut q.time_on).desired_width(100.0).hint_text("HHMMSS"));
+                        ui.end_row();
+                        ui.label("Frequency (MHz)");
+                        let r = ui.add(egui::TextEdit::singleline(&mut q.freq_mhz).desired_width(120.0).hint_text("14.070"));
+                        if r.changed() {
+                            q.band = q.freq_mhz.trim().parse::<f64>().map(|f| qsolog::band_for(f).to_string()).unwrap_or_default();
+                        }
+                        ui.end_row();
+                        ui.label("Band");
+                        ui.label(RichText::new(if q.band.is_empty() { "-" } else { &q.band }).monospace());
+                        ui.end_row();
+                        ui.label("Mode");
+                        ui.label(RichText::new(if q.submode.is_empty() { q.mode.clone() } else { format!("{} / {}", q.mode, q.submode) }).monospace());
+                        ui.end_row();
+                        ui.label("RST sent / rcvd");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut q.rst_sent).desired_width(50.0));
+                            ui.add(egui::TextEdit::singleline(&mut q.rst_rcvd).desired_width(50.0));
+                        });
+                        ui.end_row();
+                        ui.label("Name");
+                        ui.add(egui::TextEdit::singleline(&mut q.name).desired_width(200.0));
+                        ui.end_row();
+                        ui.label("QTH");
+                        ui.add(egui::TextEdit::singleline(&mut q.qth).desired_width(200.0));
+                        ui.end_row();
+                        ui.label("Comment");
+                        ui.add(egui::TextEdit::singleline(&mut q.comment).desired_width(200.0));
+                        ui.end_row();
+                    });
+                    if prev > 0 {
+                        ui.label(RichText::new(format!("Worked {} time{} before", prev, if prev == 1 { "" } else { "s" })).small().color(Color32::from_rgb(240, 190, 70)));
+                    }
+                    if q.freq_mhz.trim().is_empty() {
+                        ui.label(RichText::new("No radio frequency known: type it in, or leave it blank.").small().weak());
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!q.call.trim().is_empty(), egui::Button::new(RichText::new("Save QSO").strong()).fill(ACCENT.gamma_multiply(0.5))).clicked() {
+                            save = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+            });
+            if save {
+                if let Some(q) = self.qso_draft.take() {
+                    let call = q.call.clone();
+                    self.notice = Some(match self.logbook.add(q) {
+                        Ok(()) => format!("Logged {call}"),
+                        Err(e) => format!("Could not save the log: {e}"),
+                    });
+                }
+            } else if cancel || !open {
+                self.qso_draft = None;
+            }
+        }
+
+        // ------------------------------------------------------- QSO log window
+        if self.log_open {
+            let mut open = true;
+            egui::Window::new(format!("QSO log ({})", self.logbook.qsos.len())).open(&mut open).default_size([640.0, 360.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(p) = self.logbook.path() {
+                        ui.label(RichText::new(p.display().to_string()).small().weak());
+                        if ui.small_button("Show in folder").clicked() {
+                            #[cfg(windows)]
+                            {
+                                let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn();
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                if let Some(dir) = p.parent() {
+                                    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                                }
+                            }
+                        }
+                    } else {
+                        ui.label(RichText::new("Demo mode: not saved").small().weak());
+                    }
+                });
+                ui.label(RichText::new("Standard ADIF file: import it into any logger, LoTW, QRZ or eQSL.").small().weak());
+                ui.separator();
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Grid::new("qso_table").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                        for h in ["Date", "UTC", "Call", "Band", "Mode", "Sent", "Rcvd", "Name", "QTH", "Comment"] {
+                            ui.label(RichText::new(h).strong());
+                        }
+                        ui.end_row();
+                        for q in self.logbook.qsos.iter().rev() {
+                            let d = format!("{}-{}-{}", q.date.get(0..4).unwrap_or(""), q.date.get(4..6).unwrap_or(""), q.date.get(6..8).unwrap_or(""));
+                            ui.label(RichText::new(d).monospace());
+                            ui.label(RichText::new(q.time_on.get(0..4).unwrap_or(&q.time_on)).monospace());
+                            ui.label(RichText::new(&q.call).monospace().strong());
+                            ui.label(&q.band);
+                            ui.label(if q.submode.is_empty() { &q.mode } else { &q.submode });
+                            ui.label(&q.rst_sent);
+                            ui.label(&q.rst_rcvd);
+                            ui.label(&q.name);
+                            ui.label(&q.qth);
+                            ui.label(&q.comment);
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+            if !open {
+                self.log_open = false;
+            }
+        }
+
         // ------------------------------------------------------- settings window
         if self.settings_open {
             let mut open = true;
@@ -1792,6 +2028,9 @@ if self.s.sections.macros {
                 }
                 if ui.button("Clear RX").clicked() {
                     self.log.clear();
+                }
+                if ui.button(RichText::new("Log QSO").strong()).on_hover_text("Record this contact in your ADIF log (Ctrl+L)").clicked() {
+                    self.qso_draft = Some(self.new_qso_draft());
                 }
                 if ui.button("Save text").on_hover_text("Write the RX/TX window to a text file in your user folder").clicked() {
                     let body: String = self.log.iter().map(|(k, t)| if *k == Kind::Rx { t.clone() } else { format!("[TX] {t}") }).collect();

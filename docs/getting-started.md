@@ -63,6 +63,14 @@ fill in your details. **Abort** stops a transmission.
 **Keep the TX level low.** The audio level (Audio card) should barely move the ALC. Overdriving a digital signal
 splatters across the band. Test with a dummy load first.
 
+## Logging contacts
+
+Press **Log QSO** (or Ctrl+L) after a contact. The form is pre-filled with the time (UTC), the call from the Station card, the mode and, with a connected radio, the RF frequency and band. Edit anything, then **Save QSO**.
+
+Contacts are appended to `digirs-log.adi` in your user folder. It is a standard ADIF file, so it imports into any logger, LoTW, QRZ or eQSL. The **Log (n)** button shows the list. If you have worked a callsign before, the Station card and the form say so.
+
+Other keys: F1 to F12 send macros 1 to 12, and Esc aborts a transmission. Macros can use `{MYCALL} {CALL} {MYNAME} {MYQTH} {UTC} {DATE} {FREQ}`.
+
 ## Recording audio
 
 The **Receive** card has **Record received audio**. It saves a WAV file (8 kHz, mono) in your user folder.
