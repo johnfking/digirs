@@ -306,6 +306,11 @@ struct Settings {
     throb: throb::Config,
     #[serde(default)]
     fsq: fsq::Config,
+    /// transmit on a different audio frequency than the one being received
+    #[serde(default)]
+    split: bool,
+    #[serde(default)]
+    tx_freq: f32,
     #[serde(default)]
     sections: Sections,
     /// audio carrier frequency remembered for each mode (BPSK31, RTTY, Olivia)
@@ -324,6 +329,15 @@ impl Settings {
             1
         } else {
             0
+        }
+    }
+
+    /// Audio frequency to transmit on: the receive frequency unless split is on.
+    fn tx_hz(&self) -> f32 {
+        if self.split && self.tx_freq > 0.0 {
+            self.tx_freq
+        } else {
+            self.freq
         }
     }
 
@@ -368,6 +382,8 @@ impl Default for Settings {
             packet: packet::Config::default(),
             throb: throb::Config::default(),
             fsq: fsq::Config::default(),
+            split: false,
+            tx_freq: 0.0,
             sections: Sections::default(),
             mode_freqs: Vec::new(),
             contestia: olivia::Config::contestia_default(),
@@ -496,6 +512,10 @@ impl App {
                 // ...unless pointed at examples/fake_flex.rs
                 s.rig = RigCfg { method: Method::Flex, addr: "127.0.0.1:4992".into(), net_audio: false, ..RigCfg::default() };
             }
+            if std::env::args().any(|a| a == "--split") {
+                s.split = true;
+                s.tx_freq = 1650.0;
+            }
             s.floor_db = -105.0;
             s.ceil_db = -35.0;
             // screenshot helpers: `--mode rtty|olivia`, `--settings-window`
@@ -618,6 +638,9 @@ impl App {
             self.log.clear(); // text from the previous mode is meaningless in the new one
             let f = self.s.freq_for(m);
             self.set_freq(f);
+            if self.s.split {
+                self.s.tx_freq = self.s.freq; // each mode has its own frequency: start the new one unsplit
+            }
         }
     }
 
@@ -929,6 +952,23 @@ impl App {
         }
     }
 
+    /// Audio frequency we transmit on: the receive frequency, unless split is on.
+    fn tx_hz(&self) -> f32 {
+        self.s.tx_hz()
+    }
+
+    fn set_split(&mut self, on: bool) {
+        if on && !self.s.split {
+            self.s.tx_freq = self.s.freq;
+        }
+        self.s.split = on;
+    }
+
+    fn set_tx_freq(&mut self, f: f32) {
+        self.s.tx_freq = f.clamp(200.0, MAX_HZ - 200.0).round();
+        self.s.split = true;
+    }
+
     fn set_freq(&mut self, f: f32) {
         self.s.freq = f.clamp(200.0, MAX_HZ - 200.0).round();
         self.s.set_freq_for(self.s.mode, self.s.freq);
@@ -1087,20 +1127,21 @@ impl App {
         if self.test_ptt {
             return;
         }
+        let txf = self.tx_hz();
         let mut audio = match self.s.mode {
-            Mode::Psk31 => psk31::make_mod(self.s.psk_kind(), self.s.psk_speed, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Rtty => rtty::Modulator::new(self.s.rtty, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Olivia => olivia::Modulator::new(self.s.olivia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
-            Mode::Contestia => olivia::Modulator::new(self.s.contestia, self.s.freq).transmit_text(&text, self.s.tx_level, 1),
-            Mode::Cw => cw::Modulator::new(self.s.cw_wpm, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Domino => dominoex::Modulator::new(self.s.domino, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Thor => thor::Modulator::new(self.s.thor, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Fsq => fsq::Modulator::new(self.s.fsq, self.s.freq, &self.s.my_call).transmit_text(&text, self.s.tx_level),
-            Mode::Ifkp => ifkp::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Navtex => navtex::Modulator::new(self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Throb => throb::Modulator::new(self.s.throb, self.s.freq).transmit_text(&text, self.s.tx_level),
-            Mode::Packet => packet::Modulator::new(self.s.packet, self.s.freq, &self.s.my_call).transmit_text(&text, self.s.tx_level),
+            Mode::Psk31 => psk31::make_mod(self.s.psk_kind(), self.s.psk_speed, txf).transmit_text(&text, self.s.tx_level),
+            Mode::Rtty => rtty::Modulator::new(self.s.rtty, txf).transmit_text(&text, self.s.tx_level),
+            Mode::Olivia => olivia::Modulator::new(self.s.olivia, txf).transmit_text(&text, self.s.tx_level, 1),
+            Mode::Contestia => olivia::Modulator::new(self.s.contestia, txf).transmit_text(&text, self.s.tx_level, 1),
+            Mode::Cw => cw::Modulator::new(self.s.cw_wpm, txf).transmit_text(&text, self.s.tx_level),
+            Mode::Mfsk => mfsk::Modulator::new(self.s.mfsk, txf).transmit_text(&text, self.s.tx_level),
+            Mode::Domino => dominoex::Modulator::new(self.s.domino, txf).transmit_text(&text, self.s.tx_level),
+            Mode::Thor => thor::Modulator::new(self.s.thor, txf).transmit_text(&text, self.s.tx_level),
+            Mode::Fsq => fsq::Modulator::new(self.s.fsq, txf, &self.s.my_call).transmit_text(&text, self.s.tx_level),
+            Mode::Ifkp => ifkp::Modulator::new(txf).transmit_text(&text, self.s.tx_level),
+            Mode::Navtex => navtex::Modulator::new(txf).transmit_text(&text, self.s.tx_level),
+            Mode::Throb => throb::Modulator::new(self.s.throb, txf).transmit_text(&text, self.s.tx_level),
+            Mode::Packet => packet::Modulator::new(self.s.packet, txf, &self.s.my_call).transmit_text(&text, self.s.tx_level),
         };
         if self.s.rig.method != Method::None {
             let st = self.rig.as_ref().map(|r| r.status());
@@ -1232,7 +1273,12 @@ impl eframe::App for App {
                 } else {
                     String::new()
                 };
-                ui.label(RichText::new(format!("{:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                if self.s.split {
+                    ui.label(RichText::new(format!("RX {:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                    ui.label(RichText::new(format!("TX {:.0} Hz", self.s.tx_freq)).monospace().size(18.0).color(TX_RED));
+                } else {
+                    ui.label(RichText::new(format!("{:.0} Hz{afc}", self.s.freq)).monospace().size(18.0));
+                }
                 if self.s.mode == Mode::Cw {
                     let (txt, col) = if self.cw.locked() {
                         (format!("• signal  ~{:.0} wpm", self.cw.wpm_est), Color32::from_rgb(70, 200, 120))
@@ -2029,6 +2075,17 @@ if self.s.sections.macros {
                 if ui.button("Clear RX").clicked() {
                     self.log.clear();
                 }
+                let mut split = self.s.split;
+                if ui
+                    .checkbox(&mut split, "Split")
+                    .on_hover_text("Transmit on a different audio frequency than you receive.\nRight-click the waterfall to set the TX frequency.")
+                    .changed()
+                {
+                    self.set_split(split);
+                }
+                if self.s.split && ui.small_button("TX = RX").on_hover_text("Move the TX frequency onto the receive frequency").clicked() {
+                    self.s.tx_freq = self.s.freq;
+                }
                 if ui.button(RichText::new("Log QSO").strong()).on_hover_text("Record this contact in your ADIF log (Ctrl+L)").clicked() {
                     self.qso_draft = Some(self.new_qso_draft());
                 }
@@ -2233,10 +2290,22 @@ impl App {
             }
         }
 
-        if resp.clicked() || resp.dragged() {
+        if self.s.split {
+            let x = hz_to_x(self.s.tx_freq);
+            painter.line_segment([egui::pos2(x, img_rect.min.y), egui::pos2(x, img_rect.max.y)], Stroke::new(2.0_f32, TX_RED));
+            painter.text(egui::pos2(x + 4.0, img_rect.min.y + 2.0), Align2::LEFT_TOP, "TX", FontId::proportional(12.0), TX_RED);
+        }
+        // left click/drag: receive frequency (and transmit too, unless split). right click: transmit frequency.
+        if resp.clicked() || resp.dragged_by(egui::PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let hz = (p.x - img_rect.min.x) / img_rect.width() * MAX_HZ;
                 self.set_freq(hz);
+            }
+        }
+        if resp.secondary_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let hz = (p.x - img_rect.min.x) / img_rect.width() * MAX_HZ;
+                self.set_tx_freq(hz);
             }
         }
         if resp.hovered() {
@@ -2328,6 +2397,20 @@ mod ui_tests {
         for c in ["HELLO", "CQ", "DE", "599", "THE", "73", "2024", "A1", "ABCDEFGH"] {
             assert!(!looks_like_call(c), "{c}");
         }
+    }
+
+    #[test]
+    fn split_selects_tx_frequency() {
+        let mut s = Settings::default();
+        s.freq = 1000.0;
+        assert_eq!(s.tx_hz(), 1000.0, "no split: transmit where we receive");
+        s.split = true;
+        s.tx_freq = 0.0;
+        assert_eq!(s.tx_hz(), 1000.0, "split with no TX frequency yet falls back to RX");
+        s.tx_freq = 1650.0;
+        assert_eq!(s.tx_hz(), 1650.0);
+        s.freq = 1200.0; // retuning the receiver must not move the transmitter
+        assert_eq!(s.tx_hz(), 1650.0);
     }
 
     #[test]

@@ -63,6 +63,10 @@ fill in your details. **Abort** stops a transmission.
 **Keep the TX level low.** The audio level (Audio card) should barely move the ALC. Overdriving a digital signal
 splatters across the band. Test with a dummy load first.
 
+## Split: separate receive and transmit frequency
+
+Left-click the waterfall to tune the receiver (the transmitter follows). To answer a station while listening elsewhere, tick **Split** in the bottom bar and **right-click** the waterfall where you want to transmit. A red **TX** marker and a red TX frequency in the top bar show where you will transmit. **TX = RX** puts them back together. Switching mode starts the new mode unsplit.
+
 ## Logging contacts
 
 Press **Log QSO** (or Ctrl+L) after a contact. The form is pre-filled with the time (UTC), the call from the Station card, the mode and, with a connected radio, the RF frequency and band. Edit anything, then **Save QSO**.
