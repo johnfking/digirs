@@ -556,6 +556,7 @@ impl App {
         if m != self.s.mode {
             self.s.set_freq_for(self.s.mode, self.s.freq);
             self.s.mode = m;
+            self.log.clear(); // text from the previous mode is meaningless in the new one
             let f = self.s.freq_for(m);
             self.set_freq(f);
         }
