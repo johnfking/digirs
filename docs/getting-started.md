@@ -65,7 +65,7 @@ splatters across the band. Test with a dummy load first.
 
 ## Signal list
 
-Between the text window and the waterfall, the **Signal list** shows every carrier it can see, with its audio frequency and how far it is above the noise. Click one to tune to it. In the PSK modes and in CW, DigiRS also decodes **each carrier at the same time** and shows the latest text from every one (with the sending speed for CW), so you can read the whole band segment and pick a conversation. Hide the list from **Panels**.
+Between the text window and the waterfall, the **Signal list** shows every carrier it can see, with its audio frequency and how far it is above the noise. Click one to tune to it. In the PSK modes, CW and RTTY, DigiRS also decodes **each carrier at the same time** and shows the latest text from every one (with the sending speed for CW, and the detected polarity for RTTY; an RTTY signal is found as a pair of tones one shift apart and listed at the centre), so you can read the whole band segment and pick a conversation. Hide the list from **Panels**.
 
 ## Split: separate receive and transmit frequency
 

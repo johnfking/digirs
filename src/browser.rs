@@ -4,6 +4,7 @@
 //! Each peak gets its own PSK demodulator, so you can read every conversation in the passband and click one to tune.
 
 use crate::cw;
+use crate::rtty;
 use crate::psk31::{self, Demodulator};
 use crate::waterfall::{BINS, FFT_N, MAX_HZ};
 use std::time::{Duration, Instant};
@@ -22,6 +23,8 @@ pub enum Decode {
     Psk(u8, u32),
     /// CW at roughly this many words per minute to start with
     Cw(u32),
+    /// RTTY with this baud and shift: a signal is a pair of tones one shift apart
+    Rtty(rtty::Config),
 }
 
 impl Decode {
@@ -32,6 +35,8 @@ impl Decode {
             Decode::Psk(..) | Decode::Off => (8, 40.0),
             // CW signals are narrow and sit close together
             Decode::Cw(_) => (3, 20.0),
+            // each RTTY tone is narrow, and the pair is only ~170 Hz apart
+            Decode::Rtty(_) => (4, 20.0),
         }
     }
 }
@@ -75,7 +80,37 @@ impl Scanner {
     }
 
     /// Strongest carriers first.
+    /// Signals as the decoder will see them. For RTTY each signal is two tones one shift apart, so the peaks are
+    /// paired up and reported at the centre of the pair.
     pub fn peaks(&self, max: usize, how: Decode) -> Vec<Peak> {
+        let Decode::Rtty(cfg) = how else { return self.raw_peaks(max, how) };
+        let tones = self.raw_peaks(max * 2, how);
+        let tol = (cfg.shift * 0.2).max(12.0);
+        let mut pairs: Vec<(Peak, usize, usize)> = vec![];
+        for i in 0..tones.len() {
+            for j in i + 1..tones.len() {
+                let (a, b) = (tones[i], tones[j]);
+                if ((b.hz - a.hz) - cfg.shift).abs() <= tol && (a.snr - b.snr).abs() < 14.0 {
+                    pairs.push((Peak { hz: (a.hz + b.hz) / 2.0, snr: a.snr.min(b.snr) }, i, j));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.0.snr.partial_cmp(&a.0.snr).unwrap());
+        let mut used = vec![false; tones.len()];
+        let mut out = vec![];
+        for (p, i, j) in pairs {
+            if !used[i] && !used[j] {
+                used[i] = true;
+                used[j] = true;
+                out.push(p);
+            }
+        }
+        out.truncate(max);
+        out.sort_by(|a, b| a.hz.partial_cmp(&b.hz).unwrap());
+        out
+    }
+
+    fn raw_peaks(&self, max: usize, how: Decode) -> Vec<Peak> {
         let (guard, merge_hz) = how.spacing();
         let floor = self.noise_floor();
         let lo = (250.0 / BIN_HZ) as usize;
@@ -121,6 +156,11 @@ impl Scanner {
             last_hz = p.hz;
         }
         out = merged.into_iter().map(|(a, w, snr)| Peak { hz: a / w, snr }).collect();
+        if matches!(how, Decode::Rtty(_)) {
+            // keying sidebands of a strong tone, 40 to 90 Hz either side; the partner tone is 170 Hz away, so safe
+            let all = out.clone();
+            out.retain(|p| !all.iter().any(|q| q.snr > p.snr + 12.0 && (q.hz - p.hz).abs() < 110.0));
+        }
         if matches!(how, Decode::Cw(_)) {
             // A strong keyed carrier throws key-click sidebands for 100 Hz either side. Anything that far below a
             // near neighbour is its skirt, and so is anything 24 dB down within 500 Hz: not a station.
@@ -142,6 +182,7 @@ impl Scanner {
 enum Demod {
     Psk(Demodulator),
     Cw(cw::Demodulator),
+    Rtty(rtty::Demodulator),
 }
 
 impl Demod {
@@ -149,12 +190,14 @@ impl Demod {
         match self {
             Demod::Psk(d) => d.process(samples, out),
             Demod::Cw(d) => d.process(samples, out),
+            Demod::Rtty(d) => d.process(samples, out),
         }
     }
     fn set_freq(&mut self, f: f32) {
         match self {
             Demod::Psk(d) => d.set_freq(f),
             Demod::Cw(d) => d.set_freq(f),
+            Demod::Rtty(d) => d.set_freq(f),
         }
     }
 }
@@ -176,7 +219,15 @@ impl Channel {
     pub fn freq(&self) -> f32 {
         match &self.demod {
             Demod::Psk(d) => self.tuned + d.afc_offset(),
-            Demod::Cw(_) => self.tuned,
+            Demod::Cw(_) | Demod::Rtty(_) => self.tuned,
+        }
+    }
+
+    /// Which polarity an RTTY channel settled on (None for other modes).
+    pub fn reversed(&self) -> Option<bool> {
+        match &self.demod {
+            Demod::Rtty(d) => Some(d.reversed()),
+            _ => None,
         }
     }
 
@@ -221,7 +272,7 @@ impl Browser {
             self.cands.clear();
         }
         let (_, merge_hz) = how.spacing();
-        let reach = merge_hz * 0.75; // a peak this close to a decoder belongs to it
+        let reach = if matches!(how, Decode::Rtty(_)) { 25.0 } else { merge_hz * 0.75 }; // a peak this close to a decoder belongs to it
         // channels see all of the audio
         if decode {
             for c in &mut self.chans {
@@ -251,7 +302,7 @@ impl Browser {
                 c.best = (c.best * 0.995).max(p.snr);
                 if p.snr > c.best - 10.0 {
                     c.hz += 0.3 * (p.hz - c.hz);
-                    if (c.hz - c.tuned).abs() > if matches!(how, Decode::Cw(_)) { 2.0 } else { 3.0 } {
+                    if (c.hz - c.tuned).abs() > if matches!(how, Decode::Psk(..)) { 3.0 } else { 2.0 } {
                         c.tuned = c.hz.round();
                         c.demod.set_freq(c.tuned);
                     }
@@ -265,6 +316,7 @@ impl Browser {
                 let demod = match how {
                     Decode::Psk(kind, speed) => Demod::Psk(psk31::make_demod(kind, speed, f)),
                     Decode::Cw(wpm) => Demod::Cw(cw::Demodulator::new(wpm, f)),
+                    Decode::Rtty(cfg) => Demod::Rtty(rtty::Demodulator::new(rtty::Config { auto: true, ..cfg }, f)),
                     Decode::Off => unreachable!(),
                 };
                 self.chans.push(Channel { hz: p.hz, snr: p.snr, best: p.snr, text: String::new(), demod, tuned: f, seen: now });
@@ -376,6 +428,26 @@ mod tests {
     }
 
     #[test]
+    fn decodes_two_rtty_signals_at_once() {
+        let mut seed = 31;
+        let normal = rtty::Config { auto: false, ..rtty::Config::default() };
+        let reversed = rtty::Config { reverse: true, auto: false, ..rtty::Config::default() };
+        let a = rtty::Modulator::new(normal, 1000.0).transmit_text(&"CQ CQ DE W1AW W1AW K ".repeat(3), 0.2);
+        let c = rtty::Modulator::new(reversed, 1700.0).transmit_text(&"RYRY TEST DE K1ABC K1ABC ".repeat(3), 0.2);
+        let n = a.len().max(c.len()) + 8000;
+        let noise = noise(n, 0.01, &mut seed);
+        let x: Vec<f32> = (0..n).map(|i| noise[i] + a.get(i).copied().unwrap_or(0.0) + c.get(i).copied().unwrap_or(0.0)).collect();
+        let cut = (x.len() as f32 * 0.93) as usize;
+        let b = run(&x[..cut], Decode::Rtty(rtty::Config::default()));
+        let find = |hz: f32| b.chans.iter().find(|c| (c.hz - hz).abs() < 15.0).unwrap_or_else(|| panic!("no channel near {hz}: {:?}", b.chans.iter().map(|c| c.hz).collect::<Vec<_>>()));
+        assert!(find(1000.0).text.contains("DE W1AW"), "got {:?}", find(1000.0).text);
+        assert!(find(1700.0).text.contains("DE K1ABC"), "got {:?}", find(1700.0).text);
+        assert_eq!(find(1000.0).reversed(), Some(false));
+        assert_eq!(find(1700.0).reversed(), Some(true));
+        assert_eq!(b.chans.len(), 2, "each signal is one channel, not one per tone: {:?}", b.chans.iter().map(|c| (c.hz, c.snr)).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn changing_speed_resets_channels() {
         let mut seed = 3;
         let mut x = noise(8000 * 6, 0.02, &mut seed);
@@ -403,7 +475,11 @@ mod wavcheck {
         let Ok(path) = std::env::var("DIGIRS_WAV") else { return };
         let b = std::fs::read(path).unwrap();
         let x: Vec<f32> = b[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
-        let how = if std::env::var("DIGIRS_HOW").as_deref() == Ok("psk") { Decode::Psk(0, 1) } else { Decode::Cw(20) };
+        let how = match std::env::var("DIGIRS_HOW").as_deref() {
+            Ok("psk") => Decode::Psk(0, 1),
+            Ok("rtty") => Decode::Rtty(rtty::Config::default()),
+            _ => Decode::Cw(20),
+        };
         let mut wf = Waterfall::new();
         let mut br = Browser::new();
         let mut t = Instant::now();

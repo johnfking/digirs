@@ -1198,6 +1198,7 @@ impl App {
                 match self.s.mode {
                     Mode::Psk31 => Decode::Psk(self.s.psk_kind(), self.s.psk_speed),
                     Mode::Cw => Decode::Cw(self.s.cw_wpm),
+                    Mode::Rtty => Decode::Rtty(self.s.rtty),
                     _ => Decode::Off,
                 }
             };
@@ -2162,14 +2163,17 @@ if self.s.sections.macros {
 impl App {
     /// Carriers on the waterfall: click one to tune to it. In the PSK modes each shows what it is sending.
     fn signal_list(&mut self, ui: &mut egui::Ui) {
-        let psk = matches!(self.s.mode, Mode::Psk31 | Mode::Cw);
+        let psk = matches!(self.s.mode, Mode::Psk31 | Mode::Cw | Mode::Rtty);
         let rows: Vec<(f32, f32, String)> = if psk {
             self.browser
                 .chans
                 .iter()
                 .map(|c| {
-                    let wpm = c.wpm().map(|w| format!("{:>2.0} wpm  ", w)).unwrap_or_default();
-                    (c.freq(), c.snr, format!("{wpm}{}", c.tail(90)))
+                    let mut info = c.wpm().map(|w| format!("{:>2.0} wpm  ", w)).unwrap_or_default();
+                    if let Some(rev) = c.reversed() {
+                        info = if rev { "rev  ".into() } else { "norm ".into() };
+                    }
+                    (c.freq(), c.snr, format!("{info}{}", c.tail(90)))
                 })
                 .collect()
         } else {
