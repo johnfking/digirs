@@ -52,6 +52,7 @@ Tips:
 
 - On a Flex, use a **digital (DIGU) or USB slice** for audio modes. In a CW slice the radio shifts the
   signal to your CW pitch, so look for the trace near that pitch.
+- **Sending CW on a Flex:** with the slice in **CW** mode, DigiRS hands the text to the radio's own CW keyer (CWX), so the radio keys itself at the speed you set, and **Abort**/Esc empties the radio's buffer. In a DIGU or USB slice it sends an audio tone instead.
 - For narrow modes such as Throb, tune within about a hertz of the other station.
 - Not all calling frequencies are the same everywhere. The band buttons use common ones: check your band plan.
 

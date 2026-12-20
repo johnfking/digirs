@@ -19,7 +19,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke,
 use serde::{Deserialize, Serialize};
 use crate::flex::{self, Found};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ACCENT: Color32 = Color32::from_rgb(70, 160, 255);
 const TX_RED: Color32 = Color32::from_rgb(255, 80, 80);
@@ -251,6 +251,22 @@ fn yes() -> bool {
 
 fn default_vol() -> f32 {
     1.0
+}
+
+/// SmartSDR commands that make the radio's own keyer send `text` (the CWX interface): set the speed, then queue the
+/// text with every space replaced by 0x7f. Letters only go out in upper case; quotes cannot be sent.
+fn cwx_commands(text: &str, wpm: u32) -> Vec<String> {
+    let body: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c.to_ascii_uppercase() })
+        .filter(|c| *c != '"' && !c.is_control())
+        .collect::<String>()
+        .trim()
+        .replace(' ', "\u{7f}");
+    if body.is_empty() {
+        return vec![];
+    }
+    vec![format!("cw wpm {}", wpm.clamp(5, 100)), format!("cwx send \"{body}\"")]
 }
 
 fn default_cw_squelch() -> f32 {
@@ -501,6 +517,8 @@ pub struct App {
     log: Vec<(Kind, String)>,
     tx_text: String,
     transmitting: bool,
+    /// a CW message is being sent by the radio's own keyer until this moment
+    cwx_until: Option<Instant>,
     level: f32,
     rig: Option<Rig>,
     rig_ports: Vec<String>,
@@ -616,6 +634,7 @@ impl App {
             log: Vec::new(),
             tx_text: String::new(),
             transmitting: false,
+            cwx_until: None,
             level: 0.0,
             s,
         }
@@ -1144,6 +1163,16 @@ impl App {
         self.audio.set_net(false, &self.s.input, &self.s.output);
     }
 
+    /// Stop sending: drop queued audio, and empty the radio's CW buffer if its keyer is sending.
+    fn abort_tx(&mut self) {
+        self.audio.tx.lock().unwrap().clear();
+        if self.cwx_until.take().is_some() {
+            if let Some(r) = &self.rig {
+                r.flex("cwx clear");
+            }
+        }
+    }
+
     fn start_tx(&mut self, text: &str) {
         let text = self.expand(text);
         if text.trim().is_empty() || !self.audio.output_ok() {
@@ -1151,6 +1180,30 @@ impl App {
         }
         if self.test_ptt {
             return;
+        }
+        // A Flex slice in CW mode keys itself from its own keyer and ignores audio: hand it the text instead
+        if self.s.mode == Mode::Cw && self.s.rig.method == Method::Flex {
+            let st = self.rig.as_ref().map(|r| r.status());
+            let cw_slice = st
+                .as_ref()
+                .and_then(|s| s.flex.as_ref())
+                .and_then(|f| f.main_slice().map(|sl| sl.mode.eq_ignore_ascii_case("CW")))
+                .unwrap_or(false);
+            if st.as_ref().map(|s| s.connected).unwrap_or(false) && cw_slice {
+                let cmds = cwx_commands(&text, self.s.cw_wpm);
+                if cmds.is_empty() {
+                    return;
+                }
+                for c in cmds {
+                    self.rig.as_ref().unwrap().flex(c);
+                }
+                let secs = cw::Modulator::new(self.s.cw_wpm, 700.0).transmit_text(&text, 0.1).len() as f32 / 8000.0;
+                self.cwx_until = Some(Instant::now() + Duration::from_secs_f32(secs + 0.6));
+                self.notice = None;
+                self.append(Kind::Tx, &text);
+                self.transmitting = true;
+                return;
+            }
         }
         let txf = self.tx_hz();
         let mut audio = match self.s.mode {
@@ -1227,7 +1280,10 @@ impl App {
         self.browser.update(&self.wf.last_row_db, &samples, how, std::time::Instant::now());
         }
 
-        let tx_busy = !self.audio.tx.lock().unwrap().is_empty();
+        if self.cwx_until.map_or(false, |t| Instant::now() >= t) {
+            self.cwx_until = None;
+        }
+        let tx_busy = !self.audio.tx.lock().unwrap().is_empty() || self.cwx_until.is_some();
         if self.transmitting && !tx_busy {
             self.transmitting = false;
         }
@@ -1293,7 +1349,7 @@ impl eframe::App for App {
                 self.qso_draft = Some(self.new_qso_draft());
             }
             if self.transmitting && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.audio.tx.lock().unwrap().clear();
+                self.abort_tx();
             }
         }
         self.process_audio();
@@ -2114,7 +2170,7 @@ if self.s.sections.macros {
                     send = true;
                 }
                 if ui.add_enabled(self.transmitting, egui::Button::new("Abort").fill(TX_RED.gamma_multiply(0.5))).clicked() {
-                    self.audio.tx.lock().unwrap().clear();
+                    self.abort_tx();
                 }
                 if ui.button("Clear RX").clicked() {
                     self.log.clear();
@@ -2488,6 +2544,14 @@ fn setup_style(ctx: &egui::Context) {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn cwx_commands_for_the_radio_keyer() {
+        let c = cwx_commands("  cq cq de w1aw \"k\"\n", 18);
+        assert_eq!(c, vec!["cw wpm 18".to_string(), format!("cwx send \"CQ{0}CQ{0}DE{0}W1AW{0}K\"", '\u{7f}')]);
+        assert!(cwx_commands("   ", 20).is_empty());
+        assert_eq!(cwx_commands("e", 3)[0], "cw wpm 5");
+    }
 
     #[test]
     fn callsign_detection() {
