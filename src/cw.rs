@@ -144,30 +144,28 @@ impl Modulator {
 
 // -------------------------------------------------------------------- receive
 
-/// Offsets (Hz from the tone) of the reference channels. Another station can sit close by on either side, so
-/// there are several, and the quiet ones are the noise.
-const REF_OFFSETS: [f32; 6] = [-250.0, 250.0, -450.0, 450.0, -700.0, 700.0];
-/// How far the tone must stand above the quietest reference to count as a signal (6 dB).
-const LOCK_RATIO: f32 = 2.0;
-const REFS: usize = REF_OFFSETS.len();
-
-#[derive(Clone, Copy, Default)]
-struct Ref {
-    phase: f32,
-    lp1: C32,
-    lp2: C32,
-    peak: f32,
-}
+/// Samples the squelch stays open after the envelope last showed a keyed signal.
+const HANG: u32 = 3 * RATE as u32;
+/// How much recent text is held back while the squelch is closed (1.5 s).
+const LOOKBACK: u64 = 12000;
+pub const DEFAULT_SQUELCH_DB: f32 = 18.0;
 
 pub struct Demodulator {
     freq: f32,
     phase: f32,
-    /// noise-only reference channels beside the tone: phase, two filter stages and peak for each
-    refs: [Ref; REFS],
+    /// recent envelope samples (one per 5 ms), for the squelch
+    env_hist: std::collections::VecDeque<f32>,
+    env_n: u32,
+    /// spread of the envelope: its 90th over its 10th percentile. Noise alone stays near 4.7 (13 dB); a keyed tone is far above
+    pub contrast: f32,
+    /// squelch: the contrast, in dB, the envelope must show before anything is decoded
+    pub squelch_db: f32,
+    hold: u32,
+    clock: u64,
+    staged: std::collections::VecDeque<(u64, char)>,
     lp1: C32,
     lp2: C32,
     peak: f32,
-    ref_peak: f32,
     floor: f32,
     down: bool,
     run: u32, // samples in the current key-down or key-up state
@@ -188,11 +186,16 @@ impl Demodulator {
         Self {
             freq,
             phase: 0.0,
-            refs: [Ref::default(); REFS],
+            env_hist: std::collections::VecDeque::new(),
+            env_n: 0,
+            contrast: 0.0,
+            squelch_db: DEFAULT_SQUELCH_DB,
+            hold: 0,
+            clock: 0,
+            staged: std::collections::VecDeque::new(),
             lp1: C32::default(),
             lp2: C32::default(),
             peak: 0.0,
-            ref_peak: 0.0,
             floor: 0.0,
             down: false,
             run: 0,
@@ -210,9 +213,9 @@ impl Demodulator {
         self.freq = f;
     }
 
-    /// True while a keyed tone stands clearly above both its floor and the noise next to it.
+    /// True while a keyed tone is present: the envelope has recently been far more spread than noise alone is.
     pub fn locked(&self) -> bool {
-        self.peak > LOCK_RATIO * self.ref_peak.max(1e-9) && self.peak > 4.0 * self.floor.max(1e-9) && self.peak > 1e-4
+        self.hold > 0 && self.peak > 1e-4
     }
 
     /// Find the sender's dit length from the recent elements: split them into a short and a long group.
@@ -251,6 +254,8 @@ impl Demodulator {
             let c = (lo * hi).sqrt();
             self.dit = if c < 1.73 * self.dit { c } else { c / 3.0 };
         }
+        // no human sends faster than MAX_WPM or slower than MIN_WPM: noise glitches must not drag the speed there
+        self.dit = self.dit.clamp(dit_samples(MAX_WPM), dit_samples(MIN_WPM));
         self.wpm_est = 1.2 * RATE / self.dit;
     }
 
@@ -294,7 +299,33 @@ impl Demodulator {
         }
     }
 
+    /// Decode `samples`, adding text to `text` only while the squelch is open. The decoder runs all the time and
+    /// holds back what it reads for a moment, so when a signal opens the squelch (which takes a fraction of a
+    /// second) the first characters are still there.
     pub fn process(&mut self, samples: &[f32], text: &mut String) {
+        let mut tmp = String::new();
+        self.decode(samples, &mut tmp);
+        self.clock += samples.len() as u64;
+        for c in tmp.chars() {
+            self.staged.push_back((self.clock, c));
+        }
+        if self.hold > 0 {
+            // the squelch is open: let out what is held back and everything that comes now
+            let keep_from = self.clock.saturating_sub(LOOKBACK);
+            for (t, c) in self.staged.drain(..) {
+                if t >= keep_from {
+                    text.push(c);
+                }
+            }
+        } else {
+            let keep_from = self.clock.saturating_sub(LOOKBACK);
+            while self.staged.front().map_or(false, |&(t, _)| t < keep_from) {
+                self.staged.pop_front();
+            }
+        }
+    }
+
+    fn decode(&mut self, samples: &[f32], text: &mut String) {
         let w = TAU * self.freq / RATE;
         let a = 0.07; // two-pole low pass, about 100 Hz wide
         for &x in samples {
@@ -309,31 +340,23 @@ impl Demodulator {
             self.lp2.im += a * (self.lp1.im - self.lp2.im);
             let env = self.lp2.mag();
 
-            for (r, off) in self.refs.iter_mut().zip(REF_OFFSETS) {
-                let f = self.freq + off;
-                if f < 150.0 || f > 3200.0 {
-                    r.peak = f32::MAX; // off the edge of the audio: no use as a reference
-                    continue;
+            self.env_n += 1;
+            self.hold = self.hold.saturating_sub(1);
+            if self.env_n % 40 == 0 {
+                self.env_hist.push_back(env);
+                if self.env_hist.len() > 400 {
+                    self.env_hist.pop_front();
                 }
-                let rz = C32::new(x * r.phase.cos(), -x * r.phase.sin());
-                r.phase += TAU * f / RATE;
-                if r.phase > TAU {
-                    r.phase -= TAU;
-                }
-                r.lp1.re += a * (rz.re - r.lp1.re);
-                r.lp1.im += a * (rz.im - r.lp1.im);
-                r.lp2.re += a * (r.lp1.re - r.lp2.re);
-                r.lp2.im += a * (r.lp1.im - r.lp2.im);
-                let renv = r.lp2.mag();
-                if r.peak == f32::MAX || renv > r.peak {
-                    r.peak = renv;
-                } else {
-                    r.peak += (renv - r.peak) * (1.0 / (RATE * 4.0));
+                if self.env_n % 1000 == 0 && self.env_hist.len() >= 100 {
+                    let mut v: Vec<f32> = self.env_hist.iter().copied().collect();
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let (lo, hi) = (v[v.len() / 10], v[v.len() * 9 / 10]);
+                    self.contrast = hi / lo.max(1e-9);
+                    if 20.0 * self.contrast.max(1e-9).log10() >= self.squelch_db {
+                        self.hold = HANG;
+                    }
                 }
             }
-            // the quietest reference: neighbouring stations can't spoil it, however crowded the band
-            self.ref_peak = self.refs.iter().map(|r| r.peak).fold(f32::MAX, f32::min);
-
             // adaptive levels: peaks decay over seconds, the floor tracks the quiet level
             let decay = 1.0 / (RATE * 4.0);
             if env > self.peak {
@@ -346,7 +369,7 @@ impl Demodulator {
             } else {
                 self.floor += (env - self.floor) * (1.0 / (RATE * 3.0));
             }
-            let valid = self.locked();
+            let valid = self.peak > 1e-4 && self.peak > 3.0 * self.floor.max(1e-9);
             let span = self.peak - self.floor;
             let (hi, lo) = (self.floor + 0.55 * span, self.floor + 0.35 * span);
 
@@ -548,6 +571,14 @@ mod wavcheck {
             f += 10.0;
         }
         eprintln!("samples {} peak freq {}", x.len(), best.1);
+        {
+            let mut d = Demodulator::new(20, best.1);
+            let mut sink = String::new();
+            for (k, c) in x.chunks(8000).enumerate() {
+                d.process(c, &mut sink);
+                if k % 2 == 0 { eprintln!("t={k:>3}s contrast {:.1} peak/floor {:.1} locked {} chars {}", d.contrast, d.peak / d.floor.max(1e-9), d.locked(), sink.len()); }
+            }
+        }
         if let Ok(p2) = std::env::var("DIGIRS_PRIME") {
             // decode the second file after the decoder has already listened to the first one
             let b = std::fs::read(p2).unwrap();
@@ -555,7 +586,7 @@ mod wavcheck {
             let mut d = Demodulator::new(20, 600.0);
             let mut sink = String::new();
             d.process(&y, &mut sink);
-            eprintln!("after prime: dit {} gaps {:?} history {:?} peak {} floor {} ref {}", d.dit, d.gaps, d.history, d.peak, d.floor, d.ref_peak);
+            eprintln!("after prime: dit {} gaps {:?} history {:?} peak {} floor {}", d.dit, d.gaps, d.history, d.peak, d.floor);
             let mut out = String::new();
             d.process(&x, &mut out);
             eprintln!("end: dit {} gaps {:?} history {:?}", d.dit, d.gaps, d.history);

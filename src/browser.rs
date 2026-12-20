@@ -272,6 +272,8 @@ impl Channel {
 }
 
 pub struct Browser {
+    /// squelch for the CW decoders, dB
+    pub cw_squelch_db: f32,
     pub scanner: Scanner,
     pub chans: Vec<Channel>,
     /// what the channels were built for
@@ -283,13 +285,18 @@ pub struct Browser {
 
 impl Browser {
     pub fn new() -> Self {
-        Self { scanner: Scanner::new(), chans: vec![], cfg: Decode::Off, since_scan: 0, cands: vec![] }
+        Self { cw_squelch_db: cw::DEFAULT_SQUELCH_DB, scanner: Scanner::new(), chans: vec![], cfg: Decode::Off, since_scan: 0, cands: vec![] }
     }
 
     /// Call every frame with the newest waterfall row and the audio that produced it.
     /// `how` chooses the per-signal decoder (they cost a little CPU), or `Off` to only list the carriers.
     pub fn update(&mut self, row_db: &[f32], samples: &[f32], how: Decode, now: Instant) {
         self.scanner.feed(row_db);
+        for c in &mut self.chans {
+            if let Demod::Cw(d) = &mut c.demod {
+                d.squelch_db = self.cw_squelch_db;
+            }
+        }
         let decode = how != Decode::Off;
         if self.cfg != how {
             self.cfg = how;
@@ -340,7 +347,11 @@ impl Browser {
                 let f = p.hz.round();
                 let demod = match how {
                     Decode::Psk(kind, speed) => Demod::Psk(psk31::make_demod(kind, speed, f)),
-                    Decode::Cw(wpm) => Demod::Cw(cw::Demodulator::new(wpm, f)),
+                    Decode::Cw(wpm) => {
+                        let mut d = cw::Demodulator::new(wpm, f);
+                        d.squelch_db = self.cw_squelch_db;
+                        Demod::Cw(d)
+                    }
                     Decode::Rtty(cfg) => Demod::Rtty(rtty::Demodulator::new(rtty::Config { auto: true, ..cfg }, f)),
                     Decode::Off => unreachable!(),
                 };

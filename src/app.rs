@@ -253,6 +253,10 @@ fn default_vol() -> f32 {
     1.0
 }
 
+fn default_cw_squelch() -> f32 {
+    cw::DEFAULT_SQUELCH_DB
+}
+
 fn default_squelch() -> f32 {
     crate::browser::DEFAULT_SQUELCH_DB
 }
@@ -302,6 +306,9 @@ struct Settings {
     psk_robust: bool,
     #[serde(default = "default_wpm")]
     cw_wpm: u32,
+    /// CW squelch: how far above plain noise the keyed signal's envelope must stand before it is decoded
+    #[serde(default = "default_cw_squelch")]
+    cw_squelch_db: f32,
     /// signal list squelch: dB a carrier must stand above the noise around it
     #[serde(default = "default_squelch")]
     squelch_db: f32,
@@ -388,6 +395,7 @@ impl Default for Settings {
             psk_robust: false,
             cw_wpm: 20,
             squelch_db: crate::browser::DEFAULT_SQUELCH_DB,
+            cw_squelch_db: cw::DEFAULT_SQUELCH_DB,
             mfsk: mfsk::Config::default(),
             domino: dominoex::Config::default(),
             thor: thor::Config::default(),
@@ -748,6 +756,9 @@ impl App {
                     self.s.cw_wpm = w;
                 }
                 ui.label(RichText::new("Sending speed. Receiving follows the other station's speed by itself.").small().weak());
+                ui.add(egui::Slider::new(&mut self.s.cw_squelch_db, 10.0..=40.0).suffix(" dB").fixed_decimals(0).text("Squelch"))
+                    .on_hover_text("Nothing is decoded until the signal is this far above plain noise. Raise it if static prints stray letters; lower it for weak stations.");
+                ui.label(RichText::new("Static prints nothing; a keyed signal opens the squelch.").small().weak());
             }
             Mode::Fsq => {
                 let cur = self.s.fsq;
@@ -1211,6 +1222,8 @@ impl App {
                 }
             };
             self.browser.scanner.min_snr = self.s.squelch_db;
+        self.browser.cw_squelch_db = self.s.cw_squelch_db;
+        self.cw.squelch_db = self.s.cw_squelch_db;
         self.browser.update(&self.wf.last_row_db, &samples, how, std::time::Instant::now());
         }
 

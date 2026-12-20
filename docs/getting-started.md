@@ -69,6 +69,8 @@ Between the text window and the waterfall, the **Signal list** shows every carri
 
 **Squelch.** The slider in the list's header sets how far a signal must stand above the noise right around it (default 10 dB) before it is listed and decoded. You never need to touch the radio for this: static, a tilted noise floor and neighbouring stations are handled in software, and on a very noisy band you can simply raise the squelch.
 
+**CW squelch.** In CW mode the **Squelch** slider (CW settings, right panel) keeps static from printing letters. DigiRS watches how the tone's level swings: noise alone barely does, a keyed signal swings enormously, and only then does decoding open (it stays open a few seconds between words). If a noisy band still prints stray letters, raise it; to read very weak stations, lower it.
+
 ## Split: separate receive and transmit frequency
 
 Left-click the waterfall to tune the receiver (the transmitter follows). To answer a station while listening elsewhere, tick **Split** in the bottom bar and **right-click** the waterfall where you want to transmit. A red **TX** marker and a red TX frequency in the top bar show where you will transmit. **TX = RX** puts them back together. Switching mode starts the new mode unsplit.
