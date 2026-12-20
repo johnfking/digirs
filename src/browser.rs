@@ -55,15 +55,21 @@ pub struct Scanner {
     primed: bool,
     /// squelch: dB above the local noise floor a carrier needs to be listed
     pub min_snr: f32,
+    /// the last couple of seconds of raw rows, to compare how two frequencies are keyed
+    hist: std::collections::VecDeque<Vec<f32>>,
 }
 
 impl Scanner {
     pub fn new() -> Self {
-        Self { avg: vec![-120.0; BINS], primed: false, min_snr: DEFAULT_SQUELCH_DB }
+        Self { avg: vec![-120.0; BINS], primed: false, min_snr: DEFAULT_SQUELCH_DB, hist: Default::default() }
     }
 
     /// Fold in the newest waterfall row (power per bin, dB).
     pub fn feed(&mut self, row_db: &[f32]) {
+        self.hist.push_back(row_db[..BINS].to_vec());
+        if self.hist.len() > 80 {
+            self.hist.pop_front();
+        }
         if !self.primed {
             self.avg.copy_from_slice(&row_db[..BINS]);
             self.primed = true;
@@ -80,6 +86,30 @@ impl Scanner {
         let mut v: Vec<f32> = self.avg[lo..hi.min(BINS)].to_vec();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v[v.len() / 2]
+    }
+
+    /// How alike two frequencies' levels have moved lately (-1..1). Two things keyed by the same hand, such as a
+    /// signal and its harmonic, move together; two stations do not.
+    fn keying_similarity(&self, a_hz: f32, b_hz: f32) -> f32 {
+        let bin = |hz: f32| ((hz / BIN_HZ).round() as usize).clamp(1, BINS - 2);
+        let (ba, bb) = (bin(a_hz), bin(b_hz));
+        let series = |b: usize| -> Vec<f32> { self.hist.iter().map(|r| r[b - 1].max(r[b]).max(r[b + 1])).collect() };
+        let (x, y) = (series(ba), series(bb));
+        let n = x.len() as f32;
+        if n < 20.0 {
+            return 0.0;
+        }
+        let (mx, my) = (x.iter().sum::<f32>() / n, y.iter().sum::<f32>() / n);
+        let (mut sxy, mut sxx, mut syy) = (0.0f32, 0.0f32, 0.0f32);
+        for (a, b) in x.iter().zip(&y) {
+            sxy += (a - mx) * (b - my);
+            sxx += (a - mx) * (a - mx);
+            syy += (b - my) * (b - my);
+        }
+        if sxx < 1.0 || syy < 1.0 {
+            return 0.0; // one of them is not being keyed at all: no evidence they match
+        }
+        sxy / (sxx * syy).sqrt()
     }
 
     /// The noise level at every bin: the median of the spectrum within about 150 Hz either side. Real static is
@@ -185,6 +215,19 @@ impl Scanner {
             // keying sidebands of a strong tone, 40 to 90 Hz either side; the partner tone is 170 Hz away, so safe
             let all = out.clone();
             out.retain(|p| !all.iter().any(|q| q.snr > p.snr + 12.0 && (q.hz - p.hz).abs() < 110.0));
+        }
+        if matches!(how, Decode::Cw(_) | Decode::Psk(..)) {
+            // A strong signal is distorted by the radio and the sound chain, which makes copies of it at exactly
+            // twice and three times its frequency. Those are not stations.
+            let all = out.clone();
+            let this = &*self;
+            out.retain(|p| {
+                !all.iter().any(|q| {
+                    q.snr > p.snr
+                        && [2.0f32, 3.0, 4.0].iter().any(|k| (p.hz - k * q.hz).abs() < 6.0 + 0.05 * p.hz)
+                        && this.keying_similarity(p.hz, q.hz) > 0.7
+                })
+            });
         }
         if matches!(how, Decode::Cw(_)) {
             // A strong keyed carrier throws key-click sidebands for 100 Hz either side. Anything that far below a
@@ -538,7 +581,22 @@ mod tests {
             let c = b.chans.iter().find(|c| (c.hz - hz).abs() < 10.0).unwrap_or_else(|| panic!("no channel near {hz}: {:?} peaks {:?}", b.chans.iter().map(|c| (c.hz, c.snr)).collect::<Vec<_>>(), b.scanner.peaks(8, Decode::Cw(20))));
             assert!(c.text.contains(want), "{hz} Hz: {:?}", c.text);
         }
-        assert_eq!(b.chans.len(), 3);
+        assert_eq!(b.chans.len(), 3, "{:?}", b.chans.iter().map(|c| (c.hz, c.snr)).collect::<Vec<_>>());
+    }
+
+
+    #[test]
+    fn harmonics_are_not_stations() {
+        let mut seed = 77;
+        let sig = cw::Modulator::new(20, 660.0).transmit_text(&"CQ CQ DE W1AW W1AW K ".repeat(6), 0.3);
+        let n = sig.len() + 8000;
+        let noise = noise(n, 0.01, &mut seed);
+        // clip the signal like an overdriven audio chain: this puts copies at 2x and 3x the tone
+        let x: Vec<f32> = (0..n).map(|i| (noise[i] + sig.get(i).copied().unwrap_or(0.0) * 3.0).clamp(-0.4, 0.4)).collect();
+        let b = run(&x[..(sig.len() as f32 * 0.9) as usize], Decode::Cw(20));
+        let hz: Vec<f32> = b.chans.iter().map(|c| c.hz).collect();
+        assert_eq!(hz.len(), 1, "channels {:?}", b.chans.iter().map(|c| (c.hz, c.snr)).collect::<Vec<_>>());
+        assert!((hz[0] - 660.0).abs() < 5.0);
     }
 
     #[test]
