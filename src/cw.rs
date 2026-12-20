@@ -144,14 +144,28 @@ impl Modulator {
 
 // -------------------------------------------------------------------- receive
 
+/// Offsets (Hz from the tone) of the reference channels. Another station can sit close by on either side, so
+/// there are several, and the quiet ones are the noise.
+const REF_OFFSETS: [f32; 6] = [-250.0, 250.0, -450.0, 450.0, -700.0, 700.0];
+/// How far the tone must stand above the quietest reference to count as a signal (6 dB).
+const LOCK_RATIO: f32 = 2.0;
+const REFS: usize = REF_OFFSETS.len();
+
+#[derive(Clone, Copy, Default)]
+struct Ref {
+    phase: f32,
+    lp1: C32,
+    lp2: C32,
+    peak: f32,
+}
+
 pub struct Demodulator {
     freq: f32,
     phase: f32,
-    ref_phase: f32,
+    /// noise-only reference channels beside the tone: phase, two filter stages and peak for each
+    refs: [Ref; REFS],
     lp1: C32,
     lp2: C32,
-    rlp1: C32,
-    rlp2: C32,
     peak: f32,
     ref_peak: f32,
     floor: f32,
@@ -174,11 +188,9 @@ impl Demodulator {
         Self {
             freq,
             phase: 0.0,
-            ref_phase: 0.0,
+            refs: [Ref::default(); REFS],
             lp1: C32::default(),
             lp2: C32::default(),
-            rlp1: C32::default(),
-            rlp2: C32::default(),
             peak: 0.0,
             ref_peak: 0.0,
             floor: 0.0,
@@ -200,7 +212,7 @@ impl Demodulator {
 
     /// True while a keyed tone stands clearly above both its floor and the noise next to it.
     pub fn locked(&self) -> bool {
-        self.peak > 1.8 * self.ref_peak.max(1e-9) && self.peak > 4.0 * self.floor.max(1e-9) && self.peak > 1e-4
+        self.peak > LOCK_RATIO * self.ref_peak.max(1e-9) && self.peak > 4.0 * self.floor.max(1e-9) && self.peak > 1e-4
     }
 
     /// Find the sender's dit length from the recent elements: split them into a short and a long group.
@@ -284,7 +296,6 @@ impl Demodulator {
 
     pub fn process(&mut self, samples: &[f32], text: &mut String) {
         let w = TAU * self.freq / RATE;
-        let rw = TAU * (self.freq + 400.0) / RATE; // a noise-only reference channel beside the tone
         let a = 0.07; // two-pole low pass, about 100 Hz wide
         for &x in samples {
             let z = C32::new(x * self.phase.cos(), -x * self.phase.sin());
@@ -298,16 +309,30 @@ impl Demodulator {
             self.lp2.im += a * (self.lp1.im - self.lp2.im);
             let env = self.lp2.mag();
 
-            let rz = C32::new(x * self.ref_phase.cos(), -x * self.ref_phase.sin());
-            self.ref_phase += rw;
-            if self.ref_phase > TAU {
-                self.ref_phase -= TAU;
+            for (r, off) in self.refs.iter_mut().zip(REF_OFFSETS) {
+                let f = self.freq + off;
+                if f < 150.0 || f > 3200.0 {
+                    r.peak = f32::MAX; // off the edge of the audio: no use as a reference
+                    continue;
+                }
+                let rz = C32::new(x * r.phase.cos(), -x * r.phase.sin());
+                r.phase += TAU * f / RATE;
+                if r.phase > TAU {
+                    r.phase -= TAU;
+                }
+                r.lp1.re += a * (rz.re - r.lp1.re);
+                r.lp1.im += a * (rz.im - r.lp1.im);
+                r.lp2.re += a * (r.lp1.re - r.lp2.re);
+                r.lp2.im += a * (r.lp1.im - r.lp2.im);
+                let renv = r.lp2.mag();
+                if r.peak == f32::MAX || renv > r.peak {
+                    r.peak = renv;
+                } else {
+                    r.peak += (renv - r.peak) * (1.0 / (RATE * 4.0));
+                }
             }
-            self.rlp1.re += a * (rz.re - self.rlp1.re);
-            self.rlp1.im += a * (rz.im - self.rlp1.im);
-            self.rlp2.re += a * (self.rlp1.re - self.rlp2.re);
-            self.rlp2.im += a * (self.rlp1.im - self.rlp2.im);
-            let renv = self.rlp2.mag();
+            // the quietest reference: neighbouring stations can't spoil it, however crowded the band
+            self.ref_peak = self.refs.iter().map(|r| r.peak).fold(f32::MAX, f32::min);
 
             // adaptive levels: peaks decay over seconds, the floor tracks the quiet level
             let decay = 1.0 / (RATE * 4.0);
@@ -315,11 +340,6 @@ impl Demodulator {
                 self.peak = env;
             } else {
                 self.peak += (env - self.peak) * decay;
-            }
-            if renv > self.ref_peak {
-                self.ref_peak = renv;
-            } else {
-                self.ref_peak += (renv - self.ref_peak) * decay;
             }
             if env < self.floor || self.floor == 0.0 {
                 self.floor += (env - self.floor) * 0.01;
@@ -434,6 +454,60 @@ mod tests {
     fn through_noise_and_off_tune() {
         let out = run(20, 20, 700.0, 715.0, 1.0, "TEST DE K1ABC");
         assert!(out.contains("TEST DE K1ABC"), "got {out:?}");
+    }
+
+
+    /// Radio-like static: gaussian-ish noise, optionally band-limited, with slow gain swings and crashes.
+    fn static_noise(secs: usize, kind: u32, seed: &mut u32) -> Vec<f32> {
+        let n = secs * RATE as usize;
+        let mut rnd = |seed: &mut u32| {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        let mut lp = 0.0f32;
+        let mut lp2 = 0.0f32;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let g: f32 = (0..4).map(|_| rnd(seed)).sum(); // roughly gaussian
+            let mut x = g;
+            if kind >= 1 {
+                // narrow it to a typical CW filter: about 100..800 Hz of coloured noise
+                lp += 0.35 * (g - lp);
+                lp2 += 0.05 * (lp - lp2);
+                x = (lp - lp2) * 4.0;
+            }
+            if kind >= 2 {
+                // AGC pumping and static crashes
+                let t = i as f32 / RATE;
+                x *= 1.0 + 0.6 * (t * 0.7).sin();
+                if (i % 16000) < 300 && ((i / 16000) % 3 == 0) {
+                    x += 6.0 * rnd(seed);
+                }
+            }
+            out.push(x * 0.1);
+        }
+        out
+    }
+
+    #[test]
+    #[ignore]
+    fn noise_stress() {
+        for (kind, gain) in (0..3u32).flat_map(|k| [1.0f32, 10.0, 100.0].map(|g| (k, g))) {
+            let mut worst = 0;
+            let mut total = 0;
+            for seed0 in 1..=12u32 {
+                let mut seed = seed0 * 7919;
+                let mut x = static_noise(120, kind, &mut seed);
+                x.iter_mut().for_each(|v| *v *= gain);
+                let mut d = Demodulator::new(20, 600.0 + 40.0 * seed0 as f32);
+                let mut out = String::new();
+                d.process(&x, &mut out);
+                let n = out.chars().filter(|c| !c.is_whitespace()).count();
+                worst = worst.max(n);
+                total += n;
+            }
+            eprintln!("noise kind {kind} gain {gain}: {total} characters in 12 x 120 s, worst run {worst}");
+        }
     }
 
     #[test]

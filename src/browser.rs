@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 const BIN_HZ: f32 = crate::dsp::RATE / FFT_N as f32;
 const MAX_CHANNELS: usize = 8;
-const MIN_SNR_DB: f32 = 9.0;
+/// Default squelch: a carrier must stand this many dB above the noise right around it to be listed.
+pub const DEFAULT_SQUELCH_DB: f32 = 10.0;
 const KEEP_TEXT: usize = 600;
 
 /// What to run on each carrier.
@@ -52,11 +53,13 @@ pub struct Peak {
 pub struct Scanner {
     avg: Vec<f32>,
     primed: bool,
+    /// squelch: dB above the local noise floor a carrier needs to be listed
+    pub min_snr: f32,
 }
 
 impl Scanner {
     pub fn new() -> Self {
-        Self { avg: vec![-120.0; BINS], primed: false }
+        Self { avg: vec![-120.0; BINS], primed: false, min_snr: DEFAULT_SQUELCH_DB }
     }
 
     /// Fold in the newest waterfall row (power per bin, dB).
@@ -77,6 +80,27 @@ impl Scanner {
         let mut v: Vec<f32> = self.avg[lo..hi.min(BINS)].to_vec();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v[v.len() / 2]
+    }
+
+    /// The noise level at every bin: the median of the spectrum within about 150 Hz either side. Real static is
+    /// not flat (it tilts, and the radio's filters shape it), so a single floor for the whole passband would call
+    /// the loud end of the noise a crowd of signals.
+    fn local_floor(&self) -> Vec<f32> {
+        const HALF: usize = 40;
+        let mut out = vec![0.0; BINS];
+        let mut win: Vec<f32> = Vec::with_capacity(2 * HALF / 2 + 2);
+        for (i, o) in out.iter_mut().enumerate() {
+            win.clear();
+            let (a, b) = (i.saturating_sub(HALF), (i + HALF).min(BINS - 1));
+            let mut j = a;
+            while j <= b {
+                win.push(self.avg[j]);
+                j += 2;
+            }
+            win.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            *o = win[win.len() / 2];
+        }
+        out
     }
 
     /// Strongest carriers first.
@@ -112,13 +136,14 @@ impl Scanner {
 
     fn raw_peaks(&self, max: usize, how: Decode) -> Vec<Peak> {
         let (guard, merge_hz) = how.spacing();
-        let floor = self.noise_floor();
+        let floors = self.local_floor();
         let lo = (250.0 / BIN_HZ) as usize;
         let hi = ((MAX_HZ - 150.0) / BIN_HZ) as usize;
         let mut out = vec![];
         for i in lo.max(guard.max(6))..hi.min(BINS - guard.max(6)) {
             let v = self.avg[i];
-            if v - floor < MIN_SNR_DB {
+            let floor = floors[i];
+            if v - floor < self.min_snr {
                 continue;
             }
             let is_max = (i - guard..=i + guard).all(|j| j == i || self.avg[j] < v || (self.avg[j] == v && j > i));
@@ -129,8 +154,8 @@ impl Scanner {
             // frequency, so the loudest bin alone can be 15 Hz off; the centroid lands on the carrier.
             let (mut sw, mut sx) = (0.0f32, 0.0f32);
             for j in i - guard.min(6)..=i + guard.min(6) {
-                if self.avg[j] - floor > 3.0 {
-                    let w = 10f32.powf((self.avg[j] - floor) / 10.0);
+                if self.avg[j] - floors[j] > 3.0 {
+                    let w = 10f32.powf((self.avg[j] - floors[j]) / 10.0);
                     sw += w;
                     sx += w * j as f32;
                 }
@@ -388,6 +413,61 @@ mod tests {
         }
     }
 
+
+    /// Radio-like static: gaussian noise tilted towards the low end, with gain pumping and crashes.
+    fn static_noise(secs: usize, tilt: f32, seed: &mut u32) -> Vec<f32> {
+        let mut rnd = |seed: &mut u32| {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (*seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        let (mut lp, mut hi) = (0.0f32, 0.0f32);
+        (0..secs * 8000)
+            .map(|i| {
+                let g: f32 = (0..4).map(|_| rnd(seed)).sum();
+                lp += 0.03 * (g - lp);
+                hi += 0.6 * (g - hi); // rolls off the top
+                let t = i as f32 / 8000.0;
+                let mut x = (hi + tilt * lp * 6.0) * (1.0 + 0.5 * (t * 0.9).sin());
+                if (i % 24000) < 200 && (i / 24000) % 2 == 0 {
+                    x += 5.0 * rnd(seed);
+                }
+                x * 0.03
+            })
+            .collect()
+    }
+
+    /// (most channels at once, characters of junk on screen at the end)
+    fn junk(how: Decode, tilt: f32, seed0: u32) -> (usize, usize) {
+        let mut seed = seed0;
+        let x = static_noise(40, tilt, &mut seed);
+        let mut wf = Waterfall::new();
+        let mut b = Browser::new();
+        let mut t = Instant::now();
+        let (mut most, mut chars) = (0, 0);
+        for (k, chunk) in x.chunks(240).enumerate() {
+            wf.feed(chunk, -100.0, -30.0);
+            t += Duration::from_millis(30);
+            b.update(&wf.last_row_db, chunk, how, t);
+            most = most.max(b.chans.len());
+            if k % 33 == 0 {
+                chars = chars.max(b.chans.iter().map(|c| c.text.chars().filter(|c| !c.is_whitespace()).count()).sum());
+            }
+        }
+        (most, chars)
+    }
+
+    #[test]
+    fn static_makes_no_signals() {
+        for how in [Decode::Cw(20), Decode::Psk(0, 1)] {
+            for tilt in [0.0f32, 1.0, 3.0] {
+                for seed in [3u32, 17, 99, 1234] {
+                    let (most, chars) = junk(how, tilt, seed);
+                    assert!(most == 0 && chars == 0, "{how:?} tilt {tilt} seed {seed}: {most} channels, {chars} characters");
+                }
+            }
+        }
+    }
+
     #[test]
     fn nothing_on_pure_noise() {
         let mut seed = 9;
@@ -425,6 +505,29 @@ mod tests {
         assert!(find(700.0).text.contains("W1AW"), "got {:?}", find(700.0).text);
         assert!(find(900.0).text.contains("K1ABC"), "got {:?}", find(900.0).text);
         assert!(find(900.0).wpm().is_some());
+    }
+
+
+    #[test]
+    fn decodes_crowded_cw_band() {
+        // stations 300 Hz apart: each one is inside the neighbours' reference channels
+        let mut seed = 41;
+        let msgs = ["CQ CQ DE W1AW W1AW K ", "TEST DE K1ABC K1ABC ", "QRZ DE N2XYZ N2XYZ "];
+        let sigs: Vec<Vec<f32>> = [(600.0f32, 13u32), (900.0, 20), (1200.0, 28)]
+            .iter()
+            .zip(msgs)
+            .map(|(&(hz, wpm), m)| cw::Modulator::new(wpm, hz).transmit_text(&m.repeat(8), 0.2))
+            .collect();
+        let n = sigs.iter().map(|v| v.len()).max().unwrap() + 8000;
+        let noise = noise(n, 0.01, &mut seed);
+        let x: Vec<f32> = (0..n).map(|i| noise[i] + sigs.iter().map(|v| v.get(i).copied().unwrap_or(0.0)).sum::<f32>()).collect();
+        let shortest = sigs.iter().map(|v| v.len()).min().unwrap();
+        let b = run(&x[..(shortest as f32 * 0.9) as usize], Decode::Cw(20));
+        for (hz, want) in [(600.0f32, "W1AW"), (900.0, "K1ABC"), (1200.0, "N2XYZ")] {
+            let c = b.chans.iter().find(|c| (c.hz - hz).abs() < 10.0).unwrap_or_else(|| panic!("no channel near {hz}: {:?} peaks {:?}", b.chans.iter().map(|c| (c.hz, c.snr)).collect::<Vec<_>>(), b.scanner.peaks(8, Decode::Cw(20))));
+            assert!(c.text.contains(want), "{hz} Hz: {:?}", c.text);
+        }
+        assert_eq!(b.chans.len(), 3);
     }
 
     #[test]
