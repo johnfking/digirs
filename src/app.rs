@@ -253,6 +253,10 @@ fn default_vol() -> f32 {
     1.0
 }
 
+fn default_squelch() -> f32 {
+    crate::browser::DEFAULT_SQUELCH_DB
+}
+
 fn default_wpm() -> u32 {
     20
 }
@@ -298,6 +302,9 @@ struct Settings {
     psk_robust: bool,
     #[serde(default = "default_wpm")]
     cw_wpm: u32,
+    /// signal list squelch: dB a carrier must stand above the noise around it
+    #[serde(default = "default_squelch")]
+    squelch_db: f32,
     #[serde(default)]
     mfsk: mfsk::Config,
     #[serde(default)]
@@ -380,6 +387,7 @@ impl Default for Settings {
             psk_qpsk: false,
             psk_robust: false,
             cw_wpm: 20,
+            squelch_db: crate::browser::DEFAULT_SQUELCH_DB,
             mfsk: mfsk::Config::default(),
             domino: dominoex::Config::default(),
             thor: thor::Config::default(),
@@ -1202,7 +1210,8 @@ impl App {
                     _ => Decode::Off,
                 }
             };
-            self.browser.update(&self.wf.last_row_db, &samples, how, std::time::Instant::now());
+            self.browser.scanner.min_snr = self.s.squelch_db;
+        self.browser.update(&self.wf.last_row_db, &samples, how, std::time::Instant::now());
         }
 
         let tx_busy = !self.audio.tx.lock().unwrap().is_empty();
@@ -2183,7 +2192,14 @@ impl App {
         egui::Frame::none().fill(CARD).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let title = if psk { "Signals (decoding each carrier; click to tune)" } else { "Signals (click to tune)" };
-            ui.label(RichText::new(title).small().color(Color32::GRAY));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).small().color(Color32::GRAY));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Slider::new(&mut self.s.squelch_db, 6.0..=30.0).suffix(" dB").fixed_decimals(0).show_value(true))
+                        .on_hover_text("Squelch: how far a signal must stand above the noise around it to be listed and decoded. Raise it on a noisy band; lower it to dig out weak stations.");
+                    ui.label(RichText::new("Squelch").small().color(Color32::GRAY));
+                });
+            });
             if rows.is_empty() {
                 ui.label(RichText::new("No signals above the noise").small().weak());
                 return;

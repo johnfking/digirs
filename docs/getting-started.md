@@ -67,6 +67,8 @@ splatters across the band. Test with a dummy load first.
 
 Between the text window and the waterfall, the **Signal list** shows every carrier it can see, with its audio frequency and how far it is above the noise. Click one to tune to it. In the PSK modes, CW and RTTY, DigiRS also decodes **each carrier at the same time** and shows the latest text from every one (with the sending speed for CW, and the detected polarity for RTTY; an RTTY signal is found as a pair of tones one shift apart and listed at the centre), so you can read the whole band segment and pick a conversation. Hide the list from **Panels**.
 
+**Squelch.** The slider in the list's header sets how far a signal must stand above the noise right around it (default 10 dB) before it is listed and decoded. You never need to touch the radio for this: static, a tilted noise floor and neighbouring stations are handled in software, and on a very noisy band you can simply raise the squelch.
+
 ## Split: separate receive and transmit frequency
 
 Left-click the waterfall to tune the receiver (the transmitter follows). To answer a station while listening elsewhere, tick **Split** in the bottom bar and **right-click** the waterfall where you want to transmit. A red **TX** marker and a red TX frequency in the top bar show where you will transmit. **TX = RX** puts them back together. Switching mode starts the new mode unsplit.
